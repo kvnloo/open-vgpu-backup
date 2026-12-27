@@ -65,7 +65,7 @@ func main() {
 	cdiOut := flag.String("cdi-path", "/etc/cdi/open-vgpu.json", "CDI v0.6.0 output path (empty disables)")
 	sockPath := flag.String("socket", "", "Unix socket path to serve live allocation RPCs (empty prints inventory & exits)")
 	kubeletDir := flag.String("kubelet-dir", "", "kubelet device-plugin directory to register in, normally /var/lib/kubelet/device-plugins (empty disables)")
-	metricsAddr := flag.String("metrics-addr", "", "optional Prometheus & WebUI HTTP bind address (e.g. :9402)")
+	metricsAddr := flag.String("metrics-addr", "", "optional Prometheus & WebUI HTTP bind address (e.g. :9400)")
 	webhookAddr := flag.String("webhook-addr", "", "optional MutatingAdmissionWebhook HTTPS bind address (e.g. :9443)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate path for -webhook-addr")
 	tlsKey := flag.String("tls-key", "", "TLS private key path for -webhook-addr")
@@ -115,6 +115,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	telemetryDone := srv.StartTelemetryLoop(ctx, plugin.DefaultTelemetryInterval, os.Getenv("OPEN_VGPU_TELEMETRY_URL"), os.Getenv, nil)
+	var fleetDone <-chan struct{}
+	if fleetToken := strings.TrimSpace(os.Getenv("OPEN_VGPU_FLEET_TOKEN")); fleetToken != "" {
+		fleetDone = srv.StartFleetSyncLoop(ctx, plugin.DefaultFleetSyncInterval, os.Getenv("OPEN_VGPU_HUB_URL"), fleetToken, os.Getenv("NODE_NAME"), nil)
+	}
+
 	if *metricsAddr != "" {
 		ms := &http.Server{Addr: *metricsAddr, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
@@ -153,4 +159,8 @@ func main() {
 		<-ctx.Done()
 	}
 	<-kubeletDone // let it close and remove its socket
+	<-telemetryDone
+	if fleetDone != nil {
+		<-fleetDone
+	}
 }

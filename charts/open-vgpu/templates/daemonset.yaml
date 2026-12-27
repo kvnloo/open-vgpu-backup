@@ -59,6 +59,36 @@ spec:
             - "--reserve-mb={{ .Values.reserveHeadroomMB }}"
             - "--shim-path={{ .Values.hostShimPath }}"
             - "--kubelet-dir=/var/lib/kubelet/device-plugins"
+            {{- if .Values.metricsPort }}
+            - "--metrics-addr=:{{ .Values.metricsPort }}"
+            {{- end }}
+          {{- if .Values.metricsPort }}
+          ports:
+            - name: http-ui
+              containerPort: {{ .Values.metricsPort }}
+              protocol: TCP
+          {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- if not .Values.telemetry.enabled }}
+            - name: OPEN_VGPU_NO_ANALYTICS
+              value: "1"
+            {{- end }}
+            - name: OPEN_VGPU_HUB_URL
+              value: {{ .Values.fleet.hubUrl | default "https://vgpu.nodus-compute.ai" | quote }}
+            {{- if .Values.fleet.writeTokenSecretName }}
+            - name: OPEN_VGPU_FLEET_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.fleet.writeTokenSecretName | quote }}
+                  key: {{ .Values.fleet.writeTokenSecretKey | default "write-token" | quote }}
+            {{- else if .Values.fleet.writeToken }}
+            - name: OPEN_VGPU_FLEET_TOKEN
+              value: {{ .Values.fleet.writeToken | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

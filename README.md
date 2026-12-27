@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://data-center.nodus-compute.ai">
+<a href="https://vgpu.nodus-compute.ai">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/header-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/header-light.svg" />
@@ -22,10 +22,12 @@
 
 <p align="center">
   <a href="#quickstart"><b>Quickstart</b></a> ·
+  <a href="#local-ui--live-fleet-sync"><b>Local UI &amp; Fleet Sync</b></a> ·
   <a href="#kubernetes--helm"><b>Kubernetes &amp; DRA</b></a> ·
   <a href="#benchmarks"><b>Benchmarks</b></a> ·
   <a href="#drop-in-hami-migration"><b>HAMi Migration</b></a> ·
   <a href="#open-vgpu-vs-nodus-fabric"><b>Nodus Fabric</b></a> ·
+  <a href="https://vgpu.nodus-compute.ai"><b>Fleet Hub</b></a> ·
   <a href="https://research.nodus-compute.ai"><b>Research</b></a>
 </p>
 
@@ -40,7 +42,8 @@
 **AI teams** run multiple training, vision, and LLM serving jobs side by side on the GPUs they already own without OOM collisions. **Infra teams** get a drop-in Kubernetes Device Plugin, K8s 1.32+ DRA driver, MutatingWebhook, Kueue/Volcano gang scheduler, hardware MIG manager, and Prometheus/Grafana metrics under **Apache-2.0**.
 
 :fire: **Highlights**
-- **[v0.3.2] Full Kubernetes stack**: Kubelet `v1beta1` gRPC Device Plugin, K8s 1.32+ DRA (`DeviceClass` / `ResourceSlice`), `MutatingAdmissionWebhook`, Kueue/Volcano atomic `ScheduleGang`, and built-in `/ui` operator console (`integrations/k8s-device-plugin/`).
+- **[v0.3.3] Live Fleet Console (`vgpu.nodus-compute.ai`), `open-vgpu ui` & `open-vgpu link`**: Interactive silicon slicer & zero-Prometheus segmented-GPU dashboard locally (`open-vgpu ui` / K8s `:9400/ui`) or synced live across hosts (`open-vgpu link` $\rightarrow$ [vgpu.nodus-compute.ai/fleet](https://vgpu.nodus-compute.ai/fleet)), plus transparent zero-PII opt-out telemetry (`open-vgpu telemetry status|disable`).
+- **Full Kubernetes stack**: Kubelet `v1beta1` gRPC Device Plugin, K8s 1.32+ DRA (`DeviceClass` / `ResourceSlice`), `MutatingAdmissionWebhook`, Kueue/Volcano atomic `ScheduleGang`, and built-in `/ui` operator console (`integrations/k8s-device-plugin/`).
 - **Verified across 4 NVIDIA silicon generations**: Clean-room receipts checked in for **Ampere** (`A100 80GB`), **Ada** (`1× & 2× RTX 4090` NCCL), **Hopper** (`H100 80GB HBM3`), and **Blackwell** (`RTX PRO 6000 96GB`, CC `12.0`).
 - **32× faster symbol interposition than HAMi-core**: Zero-CUDA-header C11 `libopenvgpu.so` compiles in `<0.5 s` with stock `gcc`, adds `+0.08%` kernel launch overhead (vs. `+9.6%` on HAMi), and virtualizes `cuMemGetInfo`, NVML v1/v2, and CUDA 2D/3D/mipmap arrays across all 24 lookup doors.
 - **Elastic SM & VMM upgrade (`Nodus Fabric`)**: Recover **93% of solo H100 speed** during vLLM serving lulls via CUDA 12.8 Dual Green Contexts (`32 ↔ 132 SMs`) and pack **135.6% combined VRAM (`0 OOMs`)** via CUDA VMM ballooning — free when sharing idle GPU windows, or available offline via [Nodus Fabric Enterprise](LICENSING.md).
@@ -57,7 +60,7 @@ uv tool install open-vgpu
 # or: pip install open-vgpu
 
 # Option B: System-wide host installer (installs into /opt/open-vgpu/lib)
-curl -fsSL https://raw.githubusercontent.com/nodus-compute/open-vgpu/main/install.sh | bash
+curl -fsSL https://vgpu.nodus-compute.ai/install.sh | sh
 
 open-vgpu quickstart
 ```
@@ -87,13 +90,39 @@ Read https://raw.githubusercontent.com/nodus-compute/open-vgpu/main/llms.txt and
 
 ---
 
+## Local UI & Live Fleet Sync
+
+Visualize segmented fractional-GPU allocations, packing ratios, and consolidation savings locally on loopback (`127.0.0.1:8484`), or link multiple GPU hosts into a live shareable dashboard at **[vgpu.nodus-compute.ai](https://vgpu.nodus-compute.ai)**:
+
+```bash
+# Launch the standalone local fractional-GPU silicon console (no account or token required)
+open-vgpu ui --port 8484
+
+# Register a fleet and sync local GPU + slice telemetry to https://vgpu.nodus-compute.ai/fleet#key=...
+open-vgpu link --name "prod-gpu-cluster"
+
+# Join additional GPU worker nodes into the same fleet & stream updates every 10s
+open-vgpu link --token ovgpu_wt_... --watch --interval 10
+```
+
+**Transparent, Zero-PII Opt-Out Telemetry:** The CLI sends a single lightweight, anonymous usage ping (`open_vgpu.telemetry.v1` — hashed random install UUID, OS/arch, GPU count/model, active slice count; zero hostnames, paths, IPs, or arguments). Inspect or opt out at any time:
+
+```bash
+open-vgpu telemetry status
+open-vgpu telemetry disable   # or export OPEN_VGPU_NO_ANALYTICS=1 / DO_NOT_TRACK=1
+```
+
+*(Telemetry is also automatically disabled whenever an offline `Nodus Fabric Enterprise` `nodus_lic_v1` license is active.)*
+
+---
+
 ## Kubernetes & Helm
 
 Deploy directly from GHCR's OCI registry — no `git clone` or manual node setup required (the chart's `initContainer` stages `libopenvgpu.so` onto each GPU worker automatically):
 
 ```bash
 helm install open-vgpu oci://ghcr.io/nodus-compute/charts/open-vgpu \
-  --version 0.3.2 \
+  --version 0.3.3 \
   --namespace kube-system \
   --set slicesPerGPU=8 \
   --set webhook.enabled=true

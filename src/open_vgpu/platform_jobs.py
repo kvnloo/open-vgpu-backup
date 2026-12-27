@@ -37,28 +37,44 @@ class PlatformClient:
         self.share_path = self.state_dir / "share-state.json"
 
     def login(self, *, api_key: str, api_url: str = DEFAULT_API_URL, namespace: str = "default") -> dict[str, Any]:
-        key = api_key.strip()
-        if len(key) < 16:
+        credential = api_key.strip()
+        if len(credential) < 16:
             raise Error("invalid_api_key", "API key appears too short", 400)
         parsed = urlparse(api_url)
         if parsed.scheme != "https" or not parsed.netloc:
             raise Error("invalid_api_url", "api_url must be a valid https:// URL", 400)
+        if self.auth_path.is_symlink():
+            raise Error("insecure_auth_file", "refusing symlinked auth path", 400)
+        os.chmod(self.state_dir, 0o700)
         cfg = {
             "api_url": api_url.rstrip("/"),
             "namespace": namespace.strip() or "default",
-            "api_key": key,
+            "api_key": credential,
             "saved_at": time.time(),
         }
         tmp = self.auth_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True))
-        os.chmod(tmp, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp), flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (json.dumps(cfg, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         os.replace(tmp, self.auth_path)
         return {"logged_in": True, "api_url": cfg["api_url"], "namespace": cfg["namespace"], "auth_file": str(self.auth_path)}
 
     def _load_auth(self) -> dict[str, Any]:
+        env_token = os.environ.get("NODUS_API_KEY", "").strip()
+        if env_token and not self.auth_path.is_file():
+            return {
+                "api_url": os.environ.get("NODUS_API_URL", DEFAULT_API_URL).rstrip("/"),
+                "namespace": os.environ.get("NODUS_NAMESPACE", "default").strip() or "default",
+                "api_key": env_token,
+            }
         if not self.auth_path.is_file():
-            raise Error("not_logged_in", "run `open-vgpu login --api-key <key>` first", 401)
-        return json.loads(self.auth_path.read_text())
+            raise Error("not_logged_in", "run `open-vgpu login --api-key <key>` or set NODUS_API_KEY first", 401)
+        return json.loads(self.auth_path.read_text(encoding="utf-8"))
 
     def build_job_manifest(
         self,

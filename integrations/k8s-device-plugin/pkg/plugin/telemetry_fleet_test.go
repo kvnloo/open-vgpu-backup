@@ -1,0 +1,472 @@
+package plugin
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// shortSocketTempDir creates a short temporary directory under /tmp so AF_UNIX .sock paths
+// stay well under macOS's 104-byte sun_path limit.
+func shortSocketTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ovgpu-")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func TestTelemetryOptOutMatrix(t *testing.T) {
+	optOutVars := []string{"OPEN_VGPU_NO_ANALYTICS", "DO_NOT_TRACK", "SCARF_NO_ANALYTICS"}
+	cases := []struct {
+		val  string
+		want bool
+	}{
+		{"1", true},
+		{"true", true},
+		{"TRUE", true},
+		{"yes", true},
+		{"on", true},
+		{"  ON  ", true},
+		{"0", false},
+		{"false", false},
+		{"", false},
+	}
+
+	for _, envKey := range optOutVars {
+		for _, tc := range cases {
+			getenv := func(k string) string {
+				if k == envKey {
+					return tc.val
+				}
+				return ""
+			}
+			got := IsTelemetryOptedOut(getenv)
+			if got != tc.want {
+				t.Fatalf("IsTelemetryOptedOut(%s=%q) = %v, want %v", envKey, tc.val, got, tc.want)
+			}
+		}
+	}
+
+	// Default with all opt-out vars unset must be false (opt-out heartbeat active).
+	if IsTelemetryOptedOut(func(string) string { return "" }) {
+		t.Fatal("expected IsTelemetryOptedOut to be false when all opt-out vars are empty")
+	}
+}
+
+func TestSendTelemetryPingOnceSchemaOptOutAndFaultTolerance(t *testing.T) {
+	gpus := []PhysicalGPU{
+		{Index: 0, UUID: "GPU-BBB", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920},
+		{Index: 1, UUID: "GPU-AAA", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920},
+		{Index: 2, UUID: "GPU-CCC", Name: "NVIDIA L40S", TotalMemoryMB: 49152},
+	}
+	alloc, err := NewAllocator(gpus, Config{SlicesPerGPU: 4, ReserveHeadroomMB: 1024})
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	srv := NewServer(alloc)
+
+	// Schedule 2 fractional pods before sending heartbeat.
+	if _, err := srv.Scheduler().SchedulePod(PodGPURequest{
+		PodUID: "pod-t1", PodName: "vllm-qwen", Count: 1, MemoryMBPerGPU: 24576, ComputePctPerGPU: 50, Policy: PolicyBinpack,
+	}); err != nil {
+		t.Fatalf("SchedulePod 1: %v", err)
+	}
+	if _, err := srv.Scheduler().SchedulePod(PodGPURequest{
+		PodUID: "pod-t2", PodName: "embed-bge", Count: 1, MemoryMBPerGPU: 8192, ComputePctPerGPU: 25, Policy: PolicyBinpack,
+	}); err != nil {
+		t.Fatalf("SchedulePod 2: %v", err)
+	}
+
+	var hits atomic.Int32
+	var mu sync.Mutex
+	var rawReceived map[string]any
+	var received TelemetryPayload
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		if ct := r.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Errorf("unexpected Content-Type: %s", ct)
+		}
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		_ = json.Unmarshal(body, &rawReceived)
+		_ = json.Unmarshal(body, &received)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer ts.Close()
+
+	env := map[string]string{
+		"NODE_NAME":      "k8s-gpu-worker-07",
+		"GITHUB_ACTIONS": "true",
+	}
+	getenv := func(k string) string { return env[k] }
+
+	ok := srv.SendTelemetryPingOnce(context.Background(), ts.URL+"/api/v1/telemetry/ping", getenv, ts.Client())
+	if !ok {
+		t.Fatal("expected SendTelemetryPingOnce to return true against healthy 202 server")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 telemetry HTTP hit, got %d", hits.Load())
+	}
+
+	mu.Lock()
+	got := received
+	raw := rawReceived
+	mu.Unlock()
+
+	if got.Schema != "open_vgpu.telemetry.v1" {
+		t.Fatalf("unexpected schema: %q", got.Schema)
+	}
+	if got.Surface != "k8s_plugin" || got.Command != "k8s.heartbeat" || got.Version != "0.3.3" || got.Tier != "oss" {
+		t.Fatalf("unexpected telemetry metadata: %+v", got)
+	}
+	if got.OS != runtime.GOOS || got.Arch != runtime.GOARCH {
+		t.Fatalf("unexpected os/arch: %s/%s", got.OS, got.Arch)
+	}
+	if len(got.InstallID) != 64 {
+		t.Fatalf("expected 64-char hex install_id, got %q (len=%d)", got.InstallID, len(got.InstallID))
+	}
+	if _, err := hex.DecodeString(got.InstallID); err != nil {
+		t.Fatalf("install_id is not valid hex: %v", err)
+	}
+	// Verify deterministic SHA-256 of "open-vgpu-k8s:<nodeName>:<sortedGPUUUIDs>" and zero raw hostname leakage.
+	wantHash := sha256.Sum256([]byte("open-vgpu-k8s:k8s-gpu-worker-07:GPU-AAA,GPU-BBB,GPU-CCC"))
+	if got.InstallID != hex.EncodeToString(wantHash[:]) {
+		t.Fatalf("install_id mismatch: got %s, want %s", got.InstallID, hex.EncodeToString(wantHash[:]))
+	}
+	rawJSON, _ := json.Marshal(raw)
+	if strings.Contains(string(rawJSON), "k8s-gpu-worker-07") || strings.Contains(string(rawJSON), "GPU-AAA") {
+		t.Fatalf("PII leaked into anonymous telemetry payload: %s", string(rawJSON))
+	}
+	if got.GPUCount != 3 || got.TotalVRAMMiB != (81920+81920+49152) || got.ActiveSlices != 2 {
+		t.Fatalf("unexpected GPU/slice counts: %+v", got)
+	}
+	if len(got.GPUModels) != 2 || got.GPUModels[0] != "NVIDIA H100 80GB HBM3" || got.GPUModels[1] != "NVIDIA L40S" {
+		t.Fatalf("expected deduplicated GPU models, got %+v", got.GPUModels)
+	}
+	if !got.CI {
+		t.Fatal("expected ci=true when GITHUB_ACTIONS=true")
+	}
+
+	// Verify JENKINS_URL (URL value) also triggers ci=true while empty CI env triggers ci=false.
+	if pNoCI := srv.BuildTelemetryPayload("node-a", func(string) string { return "" }); pNoCI.CI {
+		t.Fatal("expected ci=false when CI vars are empty")
+	}
+	if pJenkins := srv.BuildTelemetryPayload("node-a", func(k string) string {
+		if k == "JENKINS_URL" {
+			return "https://jenkins.internal/"
+		}
+		return ""
+	}); !pJenkins.CI {
+		t.Fatal("expected ci=true when JENKINS_URL is set")
+	}
+
+	// Opt-out MUST skip HTTP request completely (hits stays 1).
+	env["DO_NOT_TRACK"] = "1"
+	if srv.SendTelemetryPingOnce(context.Background(), ts.URL+"/api/v1/telemetry/ping", getenv, ts.Client()) {
+		t.Fatal("expected opted-out SendTelemetryPingOnce to return false")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("opt-out leaked an HTTP request: hits=%d", hits.Load())
+	}
+	delete(env, "DO_NOT_TRACK")
+
+	// 500 server & closed server MUST never panic or block.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream failure", http.StatusInternalServerError)
+	}))
+	if srv.SendTelemetryPingOnce(context.Background(), errSrv.URL, getenv, errSrv.Client()) {
+		t.Fatal("expected HTTP 500 to return false cleanly")
+	}
+	closedURL := errSrv.URL
+	errSrv.Close()
+	if srv.SendTelemetryPingOnce(context.Background(), closedURL, getenv, nil) {
+		t.Fatal("expected closed server to return false cleanly without panic")
+	}
+
+	// Background loop fires and shuts down cleanly on context cancellation.
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	done := srv.StartTelemetryLoop(loopCtx, 20*time.Millisecond, ts.URL+"/api/v1/telemetry/ping", getenv, ts.Client())
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	loopCancel()
+	<-done
+	if hits.Load() < 2 {
+		t.Fatalf("expected StartTelemetryLoop to fire at least once, hits=%d", hits.Load())
+	}
+}
+
+func TestFleetNodeSnapshotEndpointUnixSocketAndPushFleetSync(t *testing.T) {
+	gpus := []PhysicalGPU{
+		{Index: 0, UUID: "GPU-0001", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920, NUMANode: 0, NVLinkPeers: []int{1}},
+		{Index: 1, UUID: "GPU-0002", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920, NUMANode: 0, NVLinkPeers: []int{0}},
+	}
+	alloc, err := NewAllocator(gpus, Config{SlicesPerGPU: 4, ReserveHeadroomMB: 512})
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	srv := NewServer(alloc)
+
+	// Schedule 2 fractional pods onto GPU 0 and quarantine GPU 1.
+	srv.SetGPUHealth(1, false)
+	if _, err := srv.Scheduler().SchedulePod(PodGPURequest{
+		PodUID: "pod-uid-1", PodName: "vllm-worker-0", Count: 1, MemoryMBPerGPU: 24576, ComputePctPerGPU: 50, Policy: PolicyBinpack,
+	}); err != nil {
+		t.Fatalf("SchedulePod 1: %v", err)
+	}
+	if _, err := srv.Scheduler().SchedulePod(PodGPURequest{
+		PodUID: "pod-uid-2", PodName: "reranker-worker-1", Count: 1, MemoryMBPerGPU: 12288, ComputePctPerGPU: 30, Policy: PolicySpread,
+	}); err != nil {
+		t.Fatalf("SchedulePod 2: %v", err)
+	}
+
+	snap := srv.BuildFleetNodeSnapshot("k8s-gpu-node-01")
+	if snap.Schema != "open_vgpu.fleet.node.v1" || snap.NodeID != "k8s-gpu-node-01" || snap.Hostname != "k8s-gpu-node-01" {
+		t.Fatalf("unexpected FleetNodeSnapshot header: %+v", snap)
+	}
+	if snap.Surface != "k8s_plugin" || snap.Version != "0.3.3" || snap.Tier != "oss" || snap.ObservedAt <= 0 {
+		t.Fatalf("unexpected FleetNodeSnapshot metadata: %+v", snap)
+	}
+	if len(snap.GPUs) != 2 {
+		t.Fatalf("expected 2 GPUs in snapshot, got %d", len(snap.GPUs))
+	}
+	g0, g1 := snap.GPUs[0], snap.GPUs[1]
+	if !g0.Healthy || g0.AllocatableMB != 81408 || g0.ReservedMB != (24576+12288) || g0.FreeMB != (81408-36864) || g0.ComputeReservedPct != 80 {
+		t.Fatalf("unexpected GPU 0 metrics: %+v", g0)
+	}
+	if len(g0.Slices) != 2 {
+		t.Fatalf("expected 2 slices on GPU 0, got %+v", g0.Slices)
+	}
+	if g0.Slices[0].ID != "pod-uid-1" || g0.Slices[0].Name != "vllm-worker-0" || g0.Slices[0].Owner != "pod/vllm-worker-0" ||
+		g0.Slices[0].MemLimitMB != 24576 || g0.Slices[0].ComputePct != 50 || g0.Slices[0].Policy != "binpack" || g0.Slices[0].State != "running" {
+		t.Fatalf("unexpected slice 0 on GPU 0: %+v", g0.Slices[0])
+	}
+	if g0.Slices[1].ID != "pod-uid-2" || g0.Slices[1].MemLimitMB != 12288 || g0.Slices[1].ComputePct != 30 || g0.Slices[1].Policy != "spread" {
+		t.Fatalf("unexpected slice 1 on GPU 0: %+v", g0.Slices[1])
+	}
+	if g1.Healthy {
+		t.Fatalf("expected quarantined GPU 1 to report healthy=false: %+v", g1)
+	}
+	if g1.Slices == nil || len(g1.Slices) != 0 {
+		t.Fatalf("expected empty non-nil slices array on GPU 1, got %+v", g1.Slices)
+	}
+
+	// Verify GET /v1/fleet-node over a live Unix domain socket using short /tmp path.
+	sockDir := shortSocketTempDir(t)
+	sockPath := filepath.Join(sockDir, "fleet.sock")
+	uCtx, uCancel := context.WithCancel(context.Background())
+	defer uCancel()
+	uErr := make(chan error, 1)
+	go func() { uErr <- srv.ServeUnix(uCtx, sockPath) }()
+
+	uClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+		Timeout: 3 * time.Second,
+	}
+	var resp *http.Response
+	for i := 0; i < 40; i++ {
+		resp, err = uClient.Get("http://unix/v1/fleet-node?node=k8s-gpu-node-01")
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("GET /v1/fleet-node over unix socket failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("unexpected /v1/fleet-node status/header: %d %v", resp.StatusCode, resp.Header)
+	}
+	var httpSnap FleetNodeSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&httpSnap); err != nil {
+		t.Fatalf("decode /v1/fleet-node: %v", err)
+	}
+	resp.Body.Close()
+	if httpSnap.Schema != "open_vgpu.fleet.node.v1" || len(httpSnap.GPUs[0].Slices) != 2 || httpSnap.GPUs[1].Healthy {
+		t.Fatalf("unexpected /v1/fleet-node payload: %+v", httpSnap)
+	}
+	uCancel()
+	if err := <-uErr; err != nil {
+		t.Fatalf("ServeUnix exit: %v", err)
+	}
+
+	// Verify PushFleetSyncOnce & StartFleetSyncLoop against httptest.NewServer.
+	var syncHits atomic.Int32
+	var authMu sync.Mutex
+	var gotAuth, gotPath string
+	var pushed FleetNodeSnapshot
+
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		syncHits.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		authMu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		_ = json.Unmarshal(body, &pushed)
+		authMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer hub.Close()
+
+	if err := srv.PushFleetSyncOnce(context.Background(), hub.URL, "ovgpu_wt_test", "k8s-gpu-node-01", hub.Client()); err != nil {
+		t.Fatalf("PushFleetSyncOnce failed: %v", err)
+	}
+	authMu.Lock()
+	if gotAuth != "Bearer ovgpu_wt_test" {
+		t.Fatalf("expected Authorization 'Bearer ovgpu_wt_test', got %q", gotAuth)
+	}
+	if gotPath != "/api/v1/fleet/sync" {
+		t.Fatalf("expected POST path '/api/v1/fleet/sync', got %q", gotPath)
+	}
+	if pushed.Schema != "open_vgpu.fleet.node.v1" || pushed.NodeID != "k8s-gpu-node-01" || len(pushed.GPUs[0].Slices) != 2 || pushed.GPUs[1].Healthy {
+		t.Fatalf("unexpected pushed fleet snapshot: %+v", pushed)
+	}
+	authMu.Unlock()
+
+	// StartFleetSyncLoop must keep running across periodic ticks and stop cleanly on cancel.
+	syncCtx, syncCancel := context.WithCancel(context.Background())
+	syncDone := srv.StartFleetSyncLoop(syncCtx, 25*time.Millisecond, hub.URL, "ovgpu_wt_test", "k8s-gpu-node-01", hub.Client())
+	deadline := time.Now().Add(2 * time.Second)
+	for syncHits.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	syncCancel()
+	<-syncDone
+	if syncHits.Load() < 3 {
+		t.Fatalf("expected StartFleetSyncLoop to push multiple snapshots, hits=%d", syncHits.Load())
+	}
+}
+
+func TestModernSegmentedSiliconDashboardXSSAndContent(t *testing.T) {
+	gpus := []PhysicalGPU{
+		{
+			Index:         0,
+			UUID:          `GPU-000"><img src=x onerror=alert(1)>`,
+			Name:          `NVIDIA H100 <script>evilGPU()</script>`,
+			TotalMemoryMB: 81920,
+			NUMANode:      0,
+			NVLinkPeers:   []int{1},
+		},
+		{
+			Index:         1,
+			UUID:          "GPU-001",
+			Name:          "NVIDIA H100 80GB HBM3",
+			TotalMemoryMB: 81920,
+			NUMANode:      1,
+			NVLinkPeers:   []int{0},
+		},
+	}
+	alloc, err := NewAllocator(gpus, Config{SlicesPerGPU: 4, ReserveHeadroomMB: 1024})
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	srv := NewServer(alloc)
+	srv.SetGPUHealth(1, false)
+
+	if _, err := srv.Scheduler().SchedulePod(PodGPURequest{
+		PodUID:           "uid-xss-1",
+		PodName:          "evil-<script>alert(1)</script>",
+		Count:            1,
+		MemoryMBPerGPU:   20480,
+		ComputePctPerGPU: 40,
+		Policy:           PolicyBinpack,
+		GangGroup:        `gang-<svg onload=alert(2)>`,
+	}); err != nil {
+		t.Fatalf("SchedulePod XSS 1: %v", err)
+	}
+	if _, err := srv.Scheduler().SchedulePod(PodGPURequest{
+		PodUID:           "uid-clean-2",
+		PodName:          "sglang-llama3-70b",
+		Count:            1,
+		MemoryMBPerGPU:   24576,
+		ComputePctPerGPU: 45,
+		Policy:           PolicyBinpack,
+	}); err != nil {
+		t.Fatalf("SchedulePod 2: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ui", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /ui returned HTTP %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("unexpected Content-Type: %s", ct)
+	}
+	body := rec.Body.String()
+
+	// 1. Strict XSS escaping assertions: zero raw unescaped tags/attributes allowed anywhere in document.
+	for _, forbidden := range []string{
+		"<script>alert(1)</script>",
+		"<script>evilGPU()</script>",
+		`<img src=x onerror=alert(1)>`,
+		`<svg onload=alert(2)>`,
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("XSS vulnerability: raw %q appeared unescaped in /ui HTML!", forbidden)
+		}
+	}
+	if !strings.Contains(body, "evil-&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("expected HTML-escaped pod name in /ui output")
+	}
+	if !strings.Contains(body, "gang-&lt;svg onload=alert(2)&gt;") {
+		t.Fatalf("expected HTML-escaped gang group in /ui output")
+	}
+
+	// 2. Modern Segmented-Silicon UI elements, KPI strip, Pod YAML, Fleet Link & Nodus Fabric banner assertions.
+	for _, want := range []string{
+		"#07090e",
+		"#0e131b",
+		"1px solid var(--border)",
+		"Physical GPUs",
+		"Active Fractional Slices / Pods",
+		"Packing Density",
+		"Cluster VRAM Reserved / Allocatable",
+		"Contained OOM / Admission Denials",
+		"silicon-bar",
+		"silicon-seg",
+		"silicon-free",
+		"SM Compute Reservation",
+		"HEALTHY",
+		"QUARANTINED",
+		"NVLink",
+		"sglang-llama3-70b",
+		"open-vgpu.ai/gpu",
+		"open-vgpu.ai/gpumem",
+		"vgpu.nodus-compute.ai/fleet",
+		"--set fleet.writeToken=ovgpu_wt_",
+		"Nodus Fabric",
+		"/v1/fleet-node",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing required UI element/content %q in /ui output", want)
+		}
+	}
+}

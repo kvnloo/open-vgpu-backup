@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -305,68 +306,915 @@ func (s *Server) BuildDRAResourceSlice(nodeName string) map[string]any {
 	}
 }
 
-// RenderDashboardHTML renders a zero-dependency live operator WebUI (replacing HAMi-WebUI with 0 extra pods).
+var siliconSlicePalette = [...]string{
+	"#6366f1", // electric indigo
+	"#06b6d4", // cyan
+	"#10b981", // emerald
+	"#a855f7", // violet
+	"#f59e0b", // amber
+	"#ec4899", // magenta
+	"#38bdf8", // sky
+	"#84cc16", // lime
+}
+
+func estimateGPUHourlyUSD(modelName string) float64 {
+	upper := strings.ToUpper(modelName)
+	switch {
+	case strings.Contains(upper, "B200") || strings.Contains(upper, "GB200"):
+		return 6.50
+	case strings.Contains(upper, "H200"):
+		return 4.50
+	case strings.Contains(upper, "H100"):
+		return 3.50
+	case strings.Contains(upper, "A100"):
+		return 2.20
+	case strings.Contains(upper, "L40"):
+		return 1.60
+	case strings.Contains(upper, "A10") || strings.Contains(upper, "L4") || strings.Contains(upper, "T4"):
+		return 0.85
+	default:
+		return 1.80
+	}
+}
+
+// RenderDashboardHTML renders a zero-dependency, single-binary segmented-silicon operator WebUI
+// replacing HAMi-WebUI's 3-pod Vue+NestJS+Prometheus stack with 0 extra pods.
 func (s *Server) RenderDashboardHTML() string {
-	gpus, pods := s.sched.Summary()
+	gpus, pods := s.schedulerSummarySafe()
 	s.mu.RLock()
 	denials := s.denials
 	s.mu.RUnlock()
 
+	nodeName := resolveNodeName("", os.Getenv)
+
+	type uiSlice struct {
+		podName    string
+		memMB      uint64
+		computePct int
+		policy     string
+		color      string
+	}
+	slicesByGPU := make(map[int][]uiSlice, len(gpus))
+	colorIdx := 0
+	for _, p := range pods {
+		name := strings.TrimSpace(p.PodName)
+		if name == "" {
+			name = p.PodUID
+		}
+		pol := strings.TrimSpace(p.Policy)
+		if pol == "" {
+			pol = string(PolicyBinpack)
+		}
+		col := siliconSlicePalette[colorIdx%len(siliconSlicePalette)]
+		colorIdx++
+		for pos, gpuIdx := range p.GPUIndices {
+			var memMB uint64
+			if pos < len(p.MemoryMBPerGPU) {
+				memMB = p.MemoryMBPerGPU[pos]
+			}
+			slicesByGPU[gpuIdx] = append(slicesByGPU[gpuIdx], uiSlice{
+				podName:    name,
+				memMB:      memMB,
+				computePct: p.ComputePctPerGPU,
+				policy:     pol,
+				color:      col,
+			})
+		}
+	}
+
+	healthyGPUs := 0
+	activeGPUs := 0
+	activeSlices := 0
+	var totalAllocMB, totalReservedMB uint64
+	estSavingsHr := 0.0
+
+	for _, g := range gpus {
+		if g.Healthy {
+			healthyGPUs++
+		}
+		totalAllocMB += g.AllocatableMB
+		totalReservedMB += g.ReservedMB
+		nSlices := len(slicesByGPU[g.Index])
+		activeSlices += nSlices
+		if nSlices > 0 {
+			activeGPUs++
+			if nSlices > 1 {
+				estSavingsHr += float64(nSlices-1) * estimateGPUHourlyUSD(g.Name)
+			}
+		}
+	}
+
+	packingDensity := 1.0
+	if activeGPUs > 0 {
+		packingDensity = float64(activeSlices) / float64(activeGPUs)
+	}
+	clusterVRAMPct := 0.0
+	if totalAllocMB > 0 {
+		clusterVRAMPct = (float64(totalReservedMB) * 100.0) / float64(totalAllocMB)
+	}
+	if clusterVRAMPct > 100.0 {
+		clusterVRAMPct = 100.0
+	}
+	totalFreeMB := uint64(0)
+	if totalAllocMB > totalReservedMB {
+		totalFreeMB = totalAllocMB - totalReservedMB
+	}
+
 	var cards strings.Builder
 	for _, g := range gpus {
-		pct := uint64(0)
-		if g.AllocatableMB > 0 {
-			pct = (g.ReservedMB * 100) / g.AllocatableMB
-		}
-		badge := `<span class="ok">HEALTHY</span>`
+		gpuSlices := slicesByGPU[g.Index]
+		badge := `<span class="badge ok">HEALTHY</span>`
 		if !g.Healthy {
-			badge = `<span class="bad">QUARANTINED</span>`
+			badge = `<span class="badge bad">QUARANTINED</span>`
 		}
+
+		nvlinkLabel := "PCIe Topology"
+		if len(g.NVLinkPeers) > 0 {
+			peerStrs := make([]string, len(g.NVLinkPeers))
+			for i, peer := range g.NVLinkPeers {
+				peerStrs[i] = fmt.Sprintf("GPU %d", peer)
+			}
+			nvlinkLabel = "NVLink → " + strings.Join(peerStrs, ", ")
+		}
+
+		vramPct := 0.0
+		if g.AllocatableMB > 0 {
+			vramPct = (float64(g.ReservedMB) * 100.0) / float64(g.AllocatableMB)
+		}
+		if vramPct > 100.0 {
+			vramPct = 100.0
+		}
+
+		var segs strings.Builder
+		var legend strings.Builder
+		usedPctSum := 0.0
+		for _, sl := range gpuSlices {
+			segPct := 0.0
+			if g.AllocatableMB > 0 {
+				segPct = (float64(sl.memMB) * 100.0) / float64(g.AllocatableMB)
+			}
+			if segPct > 100.0-usedPctSum {
+				segPct = 100.0 - usedPctSum
+			}
+			usedPctSum += segPct
+			escPod := html.EscapeString(sl.podName)
+			escPol := html.EscapeString(sl.policy)
+			tip := fmt.Sprintf("%s · %d MiB · %d%% SM · %s", escPod, sl.memMB, sl.computePct, escPol)
+			fmt.Fprintf(&segs,
+				`<div class="silicon-seg" style="width:%.2f%%;background:%s" title="%s"></div>`,
+				segPct, sl.color, tip,
+			)
+			fmt.Fprintf(&legend,
+				`<span class="slice-chip" title="%s"><span class="dot" style="background:%s"></span><b>%s</b> <span class="mono">%d MiB · %d%%</span></span>`,
+				tip, sl.color, escPod, sl.memMB, sl.computePct,
+			)
+		}
+		freePct := 100.0 - usedPctSum
+		if freePct < 0 {
+			freePct = 0
+		}
+		freeTip := fmt.Sprintf("Free Allocatable Headroom · %d MiB", g.FreeMB)
+		if freePct > 0 || len(gpuSlices) == 0 {
+			w := freePct
+			if len(gpuSlices) == 0 {
+				w = 100.0
+			}
+			fmt.Fprintf(&segs,
+				`<div class="silicon-seg silicon-free" style="width:%.2f%%" title="%s"></div>`,
+				w, freeTip,
+			)
+		}
+		fmt.Fprintf(&legend,
+			`<span class="slice-chip slice-chip-free" title="%s"><span class="dot dot-free"></span>Free <span class="mono">%d MiB</span></span>`,
+			freeTip, g.FreeMB,
+		)
+
+		smPct := g.ReservedCores
+		if smPct < 0 {
+			smPct = 0
+		}
+		smBarPct := smPct
+		if smBarPct > 100 {
+			smBarPct = 100
+		}
+		freeCores := 100 - smBarPct
+
+		escName := html.EscapeString(g.Name)
+		escUUID := html.EscapeString(g.UUID)
+		escNVLink := html.EscapeString(nvlinkLabel)
+
 		fmt.Fprintf(&cards,
-			`<div class="card"><div class="row"><b>GPU %d · %s</b>%s</div>`+
-				`<div class="meta">%s · NUMA %d · Active Pods: %d · Compute Reserved: %d%%</div>`+
-				`<div class="bar"><div class="fill" style="width:%d%%"></div></div>`+
-				`<div class="meta">%d MiB reserved / %d MiB allocatable (%d MiB free)</div></div>`,
-			g.Index, html.EscapeString(g.Name), badge,
-			html.EscapeString(g.UUID), g.NUMANode, g.ActivePodCount, g.ReservedCores,
-			pct, g.ReservedMB, g.AllocatableMB, g.FreeMB,
+			`<div class="gpu-card" id="gpu-card-%d" data-nvlink="%s">`+
+				`<div class="card-head">`+
+				`<div><div class="gpu-title"><span class="gpu-idx mono">GPU %d</span> %s</div></div>`+
+				`%s`+
+				`</div>`+
+				`<div class="pills">`+
+				`<span class="pill mono" title="Physical GPU UUID">%s</span>`+
+				`<span class="pill">NUMA %d</span>`+
+				`<span class="pill pill-topo">%s</span>`+
+				`<span class="pill mono">%d slice(s)</span>`+
+				`</div>`+
+				`<div class="metric-block">`+
+				`<div class="metric-label"><span>Segmented HBM Allocation</span><span class="mono">%d / %d MiB (%.1f%%) · %d MiB free</span></div>`+
+				`<div class="silicon-bar" role="img" aria-label="GPU %d segmented HBM bar">%s</div>`+
+				`<div class="slice-legend">%s</div>`+
+				`</div>`+
+				`<div class="metric-block">`+
+				`<div class="metric-label"><span>SM Compute Reservation</span><span class="mono">%d%% reserved · %d%% headroom</span></div>`+
+				`<div class="sm-bar"><div class="sm-fill" style="width:%d%%"></div></div>`+
+				`</div>`+
+				`</div>`,
+			g.Index, escNVLink,
+			g.Index, escName,
+			badge,
+			escUUID,
+			g.NUMANode,
+			escNVLink,
+			len(gpuSlices),
+			g.ReservedMB, g.AllocatableMB, vramPct, g.FreeMB,
+			g.Index, segs.String(),
+			legend.String(),
+			smPct, freeCores,
+			smBarPct,
 		)
 	}
 
 	var rows strings.Builder
 	for _, p := range pods {
+		podLabel := strings.TrimSpace(p.PodName)
+		if podLabel == "" {
+			podLabel = p.PodUID
+		}
+		gpuParts := make([]string, len(p.GPUIndices))
+		for i, idx := range p.GPUIndices {
+			gpuParts[i] = fmt.Sprintf("GPU %d", idx)
+		}
+		memParts := make([]string, len(p.MemoryMBPerGPU))
+		for i, mb := range p.MemoryMBPerGPU {
+			memParts[i] = fmt.Sprintf("%d MiB", mb)
+		}
+		pol := strings.TrimSpace(p.Policy)
+		if pol == "" {
+			pol = string(PolicyBinpack)
+		}
+		gang := strings.TrimSpace(p.GangGroup)
+		gangCell := `<span class="muted">—</span>`
+		if gang != "" {
+			gangCell = `<span class="pill mono">` + html.EscapeString(gang) + `</span>`
+		}
 		fmt.Fprintf(&rows,
-			`<tr><td>%s</td><td>%v</td><td>%v MiB</td><td>%d%%</td><td>%s</td><td>%s</td></tr>`,
-			html.EscapeString(p.PodName), p.GPUIndices, p.MemoryMBPerGPU, p.ComputePctPerGPU,
-			html.EscapeString(p.Policy), html.EscapeString(p.GangGroup),
+			`<tr>`+
+				`<td><span class="pod-name mono">%s</span></td>`+
+				`<td class="mono">%s</td>`+
+				`<td class="mono">%s</td>`+
+				`<td class="mono">%d%%</td>`+
+				`<td><span class="pill">%s</span></td>`+
+				`<td>%s</td>`+
+				`</tr>`,
+			html.EscapeString(podLabel),
+			html.EscapeString(strings.Join(gpuParts, ", ")),
+			html.EscapeString(strings.Join(memParts, " + ")),
+			p.ComputePctPerGPU,
+			html.EscapeString(pol),
+			gangCell,
 		)
 	}
 	if rows.Len() == 0 {
-		rows.WriteString(`<tr><td colspan="6" style="color:#8b949e">No active fractional pods scheduled yet.</td></tr>`)
+		rows.WriteString(`<tr><td colspan="6" class="empty-row">No active fractional pods scheduled yet — deploy a fractional Pod YAML below to pack multiple workloads per GPU.</td></tr>`)
 	}
 
-	return fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>open-vgpu Operator Console</title>
-<style>
-body{background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;margin:0;padding:28px}
-h1{font-size:20px;margin:0 0 6px} .sub{color:#8b949e;margin-bottom:22px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:24px}
-.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:16px}
-.row{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
-.meta{color:#8b949e;font-size:12px;margin:4px 0}
-.ok{background:#23863633;color:#3fb950;padding:2px 8px;border-radius:12px;font-size:11px}
-.bad{background:#da363333;color:#f85149;padding:2px 8px;border-radius:12px;font-size:11px}
-.bar{background:#21262d;height:8px;border-radius:4px;overflow:hidden;margin:8px 0}
-.fill{background:#8957e5;height:100%%}
-table{width:100%%;border-collapse:collapse;background:#161b22;border:1px solid #30363d;border-radius:8px}
-th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #21262d;font-size:13px}
-th{color:#8b949e;font-weight:600}
-.banner{margin-top:24px;background:#1c162d;border:1px solid #6e40c9;border-radius:8px;padding:14px 16px;font-size:13px}
-code{background:#0d1117;padding:2px 6px;border-radius:4px}
-</style></head><body>
-<h1>open-vgpu Node &amp; Scheduler Console</h1>
-<div class="sub">Apache-2.0 Core · DRA Driver <code>%s</code> · Contained OOM/Admission Denials: <b>%d</b></div>
-<div class="grid">%s</div>
-<table><thead><tr><th>Pod</th><th>GPUs</th><th>VRAM Quota</th><th>Compute</th><th>Policy</th><th>Gang Group</th></tr></thead><tbody>%s</tbody></table>
-<div class="banner"><b>Need dynamic SM elasticity during vLLM lulls or &gt;100%% VRAM oversubscription?</b> Upgrade in one command to <b>Nodus Fabric</b> (free with idle-capacity sharing): <code>open-vgpu share on --token nodus_et_...</code></div>
-</body></html>`, DRADriverName, denials, cards.String(), rows.String())
+	gpuSub := "All silicon healthy & isolated"
+	if healthyGPUs < len(gpus) {
+		gpuSub = fmt.Sprintf("%d GPU(s) quarantined · siblings unaffected", len(gpus)-healthyGPUs)
+	}
+
+	repl := strings.NewReplacer(
+		"{{NODE_NAME}}", html.EscapeString(nodeName),
+		"{{VERSION}}", html.EscapeString(PluginVersion),
+		"{{DRA_DRIVER}}", html.EscapeString(DRADriverName),
+		"{{KPI_GPUS}}", fmt.Sprintf("%d / %d", healthyGPUs, len(gpus)),
+		"{{KPI_GPUS_SUB}}", html.EscapeString(gpuSub),
+		"{{KPI_SLICES}}", fmt.Sprintf("%d / %d", activeSlices, len(pods)),
+		"{{KPI_DENSITY}}", fmt.Sprintf("%.2f×", packingDensity),
+		"{{KPI_SAVINGS}}", fmt.Sprintf("$%.2f/hr", estSavingsHr),
+		"{{KPI_VRAM}}", fmt.Sprintf("%d / %d MiB", totalReservedMB, totalAllocMB),
+		"{{KPI_VRAM_PCT}}", fmt.Sprintf("%.1f%% reserved · %d MiB free", clusterVRAMPct, totalFreeMB),
+		"{{KPI_VRAM_BAR}}", fmt.Sprintf("%.1f", clusterVRAMPct),
+		"{{KPI_DENIALS}}", strconv.FormatUint(denials, 10),
+		"{{POD_COUNT}}", strconv.Itoa(len(pods)),
+		"{{GPU_CARDS}}", cards.String(),
+		"{{POD_ROWS}}", rows.String(),
+	)
+	return repl.Replace(dashboardHTMLTemplate)
 }
+
+const dashboardHTMLTemplate = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>open-vgpu · Segmented-Silicon Operator Console</title>
+<style>
+:root {
+  --bg: #07090e;
+  --card: #0e131b;
+  --card-elev: #111824;
+  --code-bg: #070a10;
+  --border: #1e2636;
+  --border-hi: #2e3b54;
+  --fg: #f1f5f9;
+  --fg-dim: #94a3b8;
+  --fg-muted: #64748b;
+  --accent: #6366f1;
+  --cyan: #06b6d4;
+  --ok: #10b981;
+  --bad: #f43f5e;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  background-image: radial-gradient(ellipse 80% 36% at 50% -10%, rgba(99, 102, 241, 0.14), transparent);
+  color: var(--fg);
+  font: 13.5px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+.shell { max-width: 1360px; margin: 0 auto; padding: 24px 28px 48px; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.muted { color: var(--fg-muted); }
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 18px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.logo-mark {
+  width: 32px; height: 32px; border-radius: 8px;
+  background: linear-gradient(135deg, #6366f1 0%, #06b6d4 100%);
+  display: inline-flex; align-items: center; justify-content: center;
+  font: 700 14px var(--mono); color: #fff;
+  box-shadow: 0 0 18px rgba(99, 102, 241, 0.35);
+}
+.brand h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+.brand-sub { color: var(--fg-dim); font-size: 12px; margin-top: 1px; }
+.tag {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--card); border: 1px solid var(--border);
+  color: var(--fg-dim); padding: 3px 9px; border-radius: 999px; font-size: 11.5px;
+}
+.live-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--ok);
+  box-shadow: 0 0 8px var(--ok);
+}
+.controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.btn {
+  background: var(--card); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 7px; padding: 6px 12px; font: 500 12px var(--sans);
+  cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.btn:hover { border-color: var(--border-hi); background: var(--card-elev); }
+.btn-active { border-color: rgba(16, 185, 129, 0.45); color: #d1fae5; background: rgba(16, 185, 129, 0.09); }
+.btn-primary { border-color: rgba(99, 102, 241, 0.55); background: rgba(99, 102, 241, 0.14); color: #e0e7ff; }
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.kpi-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.kpi-label { color: var(--fg-dim); font-size: 11.5px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi-val { font: 600 21px/1.25 var(--mono); margin: 6px 0 4px; color: var(--fg); }
+.kpi-val .savings { color: var(--ok); font-size: 14px; font-weight: 600; margin-left: 6px; }
+.kpi-sub { color: var(--fg-muted); font-size: 11.5px; }
+.micro-bar { background: #161e2e; height: 4px; border-radius: 2px; overflow: hidden; margin-top: 7px; }
+.micro-fill { background: linear-gradient(90deg, var(--accent), var(--cyan)); height: 100%; }
+
+.section-head {
+  display: flex; justify-content: space-between; align-items: center;
+  margin: 22px 0 12px;
+}
+.section-head h2 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: -0.01em; color: var(--fg); }
+.section-note { font-size: 12px; color: var(--fg-muted); }
+
+.gpu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+  gap: 14px;
+}
+@media (max-width: 520px) {
+  .gpu-grid { grid-template-columns: 1fr; }
+}
+.gpu-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+.gpu-title { font-size: 14.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.gpu-idx {
+  background: rgba(99, 102, 241, 0.14); color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.32);
+  padding: 1px 7px; border-radius: 5px; font-size: 11.5px;
+}
+.badge {
+  padding: 2px 9px; border-radius: 999px; font: 600 10.5px var(--mono); letter-spacing: 0.04em;
+}
+.ok { background: rgba(16, 185, 129, 0.12); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+.bad { background: rgba(244, 63, 94, 0.14); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.34); }
+
+.pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.pill {
+  background: #0a0e15; border: 1px solid var(--border); color: var(--fg-dim);
+  padding: 2px 8px; border-radius: 6px; font-size: 11.5px;
+}
+.pill-topo { color: #67e8f9; border-color: rgba(6, 182, 212, 0.3); background: rgba(6, 182, 212, 0.08); }
+
+.metric-block { margin-top: 12px; }
+.metric-label {
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 11.5px; color: var(--fg-dim); margin-bottom: 6px;
+}
+.silicon-bar {
+  display: flex; width: 100%; height: 14px; border-radius: 6px;
+  overflow: hidden; background: #090d14; border: 1px solid var(--border);
+  gap: 1px;
+}
+.silicon-seg {
+  height: 100%; min-width: 4px;
+  transition: width 0.25s ease;
+}
+.silicon-free {
+  background: repeating-linear-gradient(
+    -45deg,
+    #101723,
+    #101723 5px,
+    #151e2e 5px,
+    #151e2e 10px
+  );
+}
+.slice-legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.slice-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: #0a0e15; border: 1px solid var(--border);
+  padding: 2px 8px; border-radius: 6px; font-size: 11.5px; color: var(--fg-dim);
+}
+.slice-chip b { color: var(--fg); font-weight: 500; }
+.slice-chip-free { color: var(--fg-muted); border-style: dashed; }
+.dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.dot-free { background: #1e293b; border: 1px solid #334155; }
+
+.sm-bar {
+  width: 100%; height: 7px; border-radius: 4px; overflow: hidden;
+  background: #090d14; border: 1px solid var(--border);
+}
+.sm-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #06b6d4, #6366f1);
+  transition: width 0.25s ease;
+}
+
+.table-wrap {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; overflow-x: auto;
+}
+table { width: 100%; border-collapse: collapse; }
+th, td {
+  text-align: left; padding: 10px 14px;
+  border-bottom: 1px solid #161e2c; font-size: 12.5px;
+}
+tr:last-child td { border-bottom: none; }
+th {
+  color: var(--fg-muted); font-weight: 600; font-size: 11px;
+  text-transform: uppercase; letter-spacing: 0.05em; background: #0b0f17;
+}
+.pod-name { color: #e2e8f0; font-weight: 500; }
+.empty-row { color: var(--fg-muted); text-align: center; padding: 22px 14px; }
+
+.drawer {
+  margin-top: 22px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 14px;
+}
+@media (max-width: 520px) {
+  .drawer { grid-template-columns: 1fr; }
+}
+.drawer-card {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; padding: 15px 17px;
+}
+.drawer-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  margin-bottom: 8px;
+}
+.drawer-title { font-size: 13px; font-weight: 600; color: var(--fg); }
+.drawer-desc { font-size: 12px; color: var(--fg-dim); margin-bottom: 10px; }
+pre.snippet {
+  margin: 0; padding: 11px 13px; border-radius: 8px;
+  background: var(--code-bg); border: 1px solid var(--border);
+  color: #cbd5e1; font: 11.5px/1.55 var(--mono); overflow-x: auto;
+}
+.drawer-desc a, .banner a { color: #818cf8; text-decoration: none; }
+.drawer-desc a:hover, .banner a:hover { text-decoration: underline; }
+
+.banner {
+  margin-top: 18px;
+  background: linear-gradient(90deg, rgba(99, 102, 241, 0.12) 0%, rgba(6, 182, 212, 0.08) 100%);
+  border: 1px solid rgba(99, 102, 241, 0.38);
+  border-radius: 10px;
+  padding: 14px 18px;
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+  font-size: 12.5px; color: #e2e8f0;
+}
+.banner code {
+  background: var(--code-bg); border: 1px solid var(--border);
+  padding: 3px 8px; border-radius: 6px; font-family: var(--mono); font-size: 11.5px; color: #a5b4fc;
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-mark">vG</span>
+      <div>
+        <h1>open-vgpu Segmented-Silicon Console</h1>
+        <div class="brand-sub">Single-Binary Zero-Pod Operator UI · Apache-2.0 Core · DRA <span class="mono">{{DRA_DRIVER}}</span></div>
+      </div>
+      <span class="tag mono"><span class="live-dot" id="live-dot"></span>Node: <span id="node-id">{{NODE_NAME}}</span></span>
+      <span class="tag mono">v{{VERSION}}</span>
+    </div>
+    <div class="controls">
+      <button type="button" class="btn btn-active" id="autorefresh-btn" aria-pressed="true" onclick="toggleAutoRefresh()">
+        <span class="mono" id="autorefresh-label">Auto-Refresh: 5s ON</span>
+      </button>
+      <button type="button" class="btn" onclick="refreshSnapshotNow()">Sync Now</button>
+      <a class="btn btn-primary" href="#quickstart-drawer" style="text-decoration:none">Pod YAML &amp; Fleet Link</a>
+    </div>
+  </header>
+
+  <section class="kpi-strip" aria-label="Executive Cluster GPU KPIs">
+    <div class="kpi-card">
+      <div class="kpi-label">Physical GPUs</div>
+      <div class="kpi-val mono" id="kpi-gpus">{{KPI_GPUS}}</div>
+      <div class="kpi-sub" id="kpi-gpus-sub">{{KPI_GPUS_SUB}}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Active Fractional Slices / Pods</div>
+      <div class="kpi-val mono" id="kpi-slices">{{KPI_SLICES}}</div>
+      <div class="kpi-sub">Arbitrary MiB &amp; SM-% quotas</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Packing Density &amp; Est. Savings</div>
+      <div class="kpi-val mono"><span id="kpi-density">{{KPI_DENSITY}}</span><span class="savings" id="kpi-savings">{{KPI_SAVINGS}}</span></div>
+      <div class="kpi-sub">Consolidated vs dedicated whole-GPU pods</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Cluster VRAM Reserved / Allocatable</div>
+      <div class="kpi-val mono" id="kpi-vram">{{KPI_VRAM}}</div>
+      <div class="kpi-sub mono" id="kpi-vram-pct">{{KPI_VRAM_PCT}}</div>
+      <div class="micro-bar"><div class="micro-fill" id="kpi-vram-bar" style="width:{{KPI_VRAM_BAR}}%"></div></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Contained OOM / Admission Denials</div>
+      <div class="kpi-val mono" id="kpi-denials">{{KPI_DENIALS}}</div>
+      <div class="kpi-sub">Fail-closed C11 shim &amp; webhook isolation</div>
+    </div>
+  </section>
+
+  <div class="section-head">
+    <h2>Per-GPU Segmented Silicon Telemetry</h2>
+    <span class="section-note mono" id="sync-status">Live feed: GET /v1/fleet-node</span>
+  </div>
+  <section class="gpu-grid" id="gpu-grid">{{GPU_CARDS}}</section>
+
+  <div class="section-head">
+    <h2>Active Fractional Pods (<span id="pod-count">{{POD_COUNT}}</span>)</h2>
+    <span class="section-note">Drop-in native <span class="mono">open-vgpu.ai/*</span> &amp; HAMi <span class="mono">nvidia.com/gpumem</span> compatibility</span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Pod</th>
+          <th>GPUs</th>
+          <th>VRAM Quota</th>
+          <th>Compute %</th>
+          <th>Scheduler Policy</th>
+          <th>Gang Group</th>
+        </tr>
+      </thead>
+      <tbody id="pods-tbody">{{POD_ROWS}}</tbody>
+    </table>
+  </div>
+
+  <section class="drawer" id="quickstart-drawer">
+    <div class="drawer-card">
+      <div class="drawer-head">
+        <span class="drawer-title">1. Schedule a Fractional GPU Pod</span>
+        <button type="button" class="btn mono" onclick="copyCode('pod-yaml-snippet', this)">Copy YAML</button>
+      </div>
+      <div class="drawer-desc">Request exact MiB &amp; SM compute % per container via <span class="mono">open-vgpu.ai/gpu</span> + <span class="mono">open-vgpu.ai/gpumem</span>:</div>
+      <pre class="snippet" id="pod-yaml-snippet">apiVersion: v1
+kind: Pod
+metadata:
+  name: vllm-qwen-fractional
+  annotations:
+    open-vgpu.ai/scheduler-policy: "binpack"
+spec:
+  containers:
+    - name: vllm
+      image: vllm/vllm-openai:v0.9.1
+      resources:
+        limits:
+          open-vgpu.ai/gpu: "1"
+          open-vgpu.ai/gpumem: "24576"
+          open-vgpu.ai/gpucores: "50"</pre>
+    </div>
+
+    <div class="drawer-card">
+      <div class="drawer-head">
+        <span class="drawer-title">2. Link Cluster to Multi-Node Fleet Control Plane</span>
+        <button type="button" class="btn mono" onclick="copyCode('fleet-helm-snippet', this)">Copy Helm Cmd</button>
+      </div>
+      <div class="drawer-desc">Stream live <span class="mono">open_vgpu.fleet.node.v1</span> topology across clusters to <a href="https://vgpu.nodus-compute.ai/fleet" target="_blank" rel="noopener noreferrer">https://vgpu.nodus-compute.ai/fleet</a>:</div>
+      <pre class="snippet" id="fleet-helm-snippet">helm upgrade --install open-vgpu ./charts/open-vgpu \
+  --namespace kube-system \
+  --set fleet.hubUrl=https://vgpu.nodus-compute.ai \
+  --set fleet.writeToken=ovgpu_wt_YOUR_WRITE_TOKEN</pre>
+    </div>
+  </section>
+
+  <div class="banner">
+    <div>
+      <b>Hitting bursty vLLM/SGLang SM ceilings or &gt;100% combined multi-model VRAM?</b>
+      Upgrade to <b>Nodus Fabric</b> for 5&nbsp;ns CUDA 12.8 Green-Context SM elasticity (<span class="mono">32 ↔ 132 SMs</span>), 135.6% CUDA VMM memory ballooning, and 4-layer zero-lateral-movement enclaves.
+    </div>
+    <div><code>open-vgpu share on --token nodus_et_...</code></div>
+  </div>
+</div>
+
+<script>
+(function() {
+  var PALETTE = ["#6366f1","#06b6d4","#10b981","#a855f7","#f59e0b","#ec4899","#38bdf8","#84cc16"];
+  var autoRefresh = true;
+  var timerId = null;
+
+  function hourlyRate(name) {
+    var u = String(name || "").toUpperCase();
+    if (u.indexOf("B200") >= 0 || u.indexOf("GB200") >= 0) return 6.50;
+    if (u.indexOf("H200") >= 0) return 4.50;
+    if (u.indexOf("H100") >= 0) return 3.50;
+    if (u.indexOf("A100") >= 0) return 2.20;
+    if (u.indexOf("L40") >= 0) return 1.60;
+    if (u.indexOf("A10") >= 0 || u.indexOf("L4") >= 0 || u.indexOf("T4") >= 0) return 0.85;
+    return 1.80;
+  }
+
+  function mk(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+
+  function renderFleetSnapshot(snap) {
+    if (!snap || !Array.isArray(snap.gpus)) return;
+    if (snap.node_id) {
+      var nodeEl = document.getElementById("node-id");
+      if (nodeEl) nodeEl.textContent = snap.node_id;
+    }
+
+    var healthy = 0, activeGPUs = 0, activeSlices = 0, totalAlloc = 0, totalRes = 0, savings = 0;
+    var podsMap = {};
+    var podColor = {};
+    var cIdx = 0;
+
+    snap.gpus.forEach(function(g) {
+      if (g.healthy) healthy++;
+      totalAlloc += (g.allocatable_mb || 0);
+      totalRes += (g.reserved_mb || 0);
+      var sl = Array.isArray(g.slices) ? g.slices : [];
+      activeSlices += sl.length;
+      if (sl.length > 0) {
+        activeGPUs++;
+        if (sl.length > 1) savings += (sl.length - 1) * hourlyRate(g.name);
+      }
+      sl.forEach(function(s) {
+        var key = s.name || s.id;
+        if (!podColor[key]) {
+          podColor[key] = PALETTE[cIdx % PALETTE.length];
+          cIdx++;
+        }
+        if (!podsMap[key]) {
+          podsMap[key] = { name: key, gpus: [], mems: [], compute: s.compute_pct || 100, policy: s.policy || "binpack" };
+        }
+        podsMap[key].gpus.push("GPU " + g.index);
+        podsMap[key].mems.push((s.mem_limit_mb || 0) + " MiB");
+      });
+    });
+
+    var podKeys = Object.keys(podsMap);
+    var density = activeGPUs > 0 ? (activeSlices / activeGPUs) : 1.0;
+    var vramPct = totalAlloc > 0 ? Math.min(100, (totalRes * 100) / totalAlloc) : 0;
+    var freeTotal = totalAlloc > totalRes ? (totalAlloc - totalRes) : 0;
+
+    document.getElementById("kpi-gpus").textContent = healthy + " / " + snap.gpus.length;
+    document.getElementById("kpi-gpus-sub").textContent = healthy < snap.gpus.length
+      ? ((snap.gpus.length - healthy) + " GPU(s) quarantined · siblings unaffected")
+      : "All silicon healthy & isolated";
+    document.getElementById("kpi-slices").textContent = activeSlices + " / " + podKeys.length;
+    document.getElementById("kpi-density").textContent = density.toFixed(2) + "×";
+    document.getElementById("kpi-savings").textContent = "$" + savings.toFixed(2) + "/hr";
+    document.getElementById("kpi-vram").textContent = totalRes + " / " + totalAlloc + " MiB";
+    document.getElementById("kpi-vram-pct").textContent = vramPct.toFixed(1) + "% reserved · " + freeTotal + " MiB free";
+    document.getElementById("kpi-vram-bar").style.width = vramPct.toFixed(1) + "%";
+    document.getElementById("kpi-denials").textContent = String(snap.denials || 0);
+    document.getElementById("pod-count").textContent = String(podKeys.length);
+
+    var grid = document.getElementById("gpu-grid");
+    var prevTopo = {};
+    Array.prototype.forEach.call(grid.querySelectorAll(".gpu-card"), function(c) {
+      prevTopo[c.id] = c.getAttribute("data-nvlink") || "PCIe Topology";
+    });
+    grid.textContent = "";
+
+    snap.gpus.forEach(function(g) {
+      var cardId = "gpu-card-" + g.index;
+      var topo = prevTopo[cardId] || "PCIe Topology";
+      var card = mk("div", "gpu-card");
+      card.id = cardId;
+      card.setAttribute("data-nvlink", topo);
+
+      var head = mk("div", "card-head");
+      var titleWrap = mk("div");
+      var title = mk("div", "gpu-title");
+      title.appendChild(mk("span", "gpu-idx mono", "GPU " + g.index));
+      title.appendChild(document.createTextNode(" " + (g.name || "NVIDIA GPU")));
+      titleWrap.appendChild(title);
+      head.appendChild(titleWrap);
+      head.appendChild(mk("span", g.healthy ? "badge ok" : "badge bad", g.healthy ? "HEALTHY" : "QUARANTINED"));
+      card.appendChild(head);
+
+      var sl = Array.isArray(g.slices) ? g.slices : [];
+      var pills = mk("div", "pills");
+      pills.appendChild(mk("span", "pill mono", g.uuid || ""));
+      pills.appendChild(mk("span", "pill", "NUMA " + (g.numa_node || 0)));
+      pills.appendChild(mk("span", "pill pill-topo", topo));
+      pills.appendChild(mk("span", "pill mono", sl.length + " slice(s)"));
+      card.appendChild(pills);
+
+      var gPct = g.allocatable_mb > 0 ? Math.min(100, ((g.reserved_mb || 0) * 100) / g.allocatable_mb) : 0;
+      var mb1 = mk("div", "metric-block");
+      var ml1 = mk("div", "metric-label");
+      ml1.appendChild(mk("span", "", "Segmented HBM Allocation"));
+      ml1.appendChild(mk("span", "mono", (g.reserved_mb || 0) + " / " + (g.allocatable_mb || 0) + " MiB (" + gPct.toFixed(1) + "%) · " + (g.free_mb || 0) + " MiB free"));
+      mb1.appendChild(ml1);
+
+      var bar = mk("div", "silicon-bar");
+      var legend = mk("div", "slice-legend");
+      var usedSum = 0;
+      sl.forEach(function(s) {
+        var key = s.name || s.id;
+        var col = podColor[key] || PALETTE[0];
+        var segPct = g.allocatable_mb > 0 ? Math.min(100 - usedSum, ((s.mem_limit_mb || 0) * 100) / g.allocatable_mb) : 0;
+        usedSum += segPct;
+        var tip = key + " · " + (s.mem_limit_mb || 0) + " MiB · " + (s.compute_pct || 100) + "% SM · " + (s.policy || "binpack");
+        var seg = mk("div", "silicon-seg");
+        seg.style.width = segPct.toFixed(2) + "%";
+        seg.style.background = col;
+        seg.setAttribute("title", tip);
+        bar.appendChild(seg);
+
+        var chip = mk("span", "slice-chip");
+        chip.setAttribute("title", tip);
+        var dot = mk("span", "dot");
+        dot.style.background = col;
+        chip.appendChild(dot);
+        chip.appendChild(mk("b", "", key));
+        chip.appendChild(mk("span", "mono", (s.mem_limit_mb || 0) + " MiB · " + (s.compute_pct || 100) + "%"));
+        legend.appendChild(chip);
+      });
+      var freePct = Math.max(0, 100 - usedSum);
+      var freeTip = "Free Allocatable Headroom · " + (g.free_mb || 0) + " MiB";
+      if (freePct > 0 || sl.length === 0) {
+        var fseg = mk("div", "silicon-seg silicon-free");
+        fseg.style.width = (sl.length === 0 ? 100 : freePct).toFixed(2) + "%";
+        fseg.setAttribute("title", freeTip);
+        bar.appendChild(fseg);
+      }
+      var fchip = mk("span", "slice-chip slice-chip-free");
+      fchip.setAttribute("title", freeTip);
+      fchip.appendChild(mk("span", "dot dot-free"));
+      fchip.appendChild(document.createTextNode("Free "));
+      fchip.appendChild(mk("span", "mono", (g.free_mb || 0) + " MiB"));
+      legend.appendChild(fchip);
+
+      mb1.appendChild(bar);
+      mb1.appendChild(legend);
+      card.appendChild(mb1);
+
+      var smPct = Math.max(0, Math.min(100, g.compute_reserved_pct || 0));
+      var mb2 = mk("div", "metric-block");
+      var ml2 = mk("div", "metric-label");
+      ml2.appendChild(mk("span", "", "SM Compute Reservation"));
+      ml2.appendChild(mk("span", "mono", smPct + "% reserved · " + (100 - smPct) + "% headroom"));
+      mb2.appendChild(ml2);
+      var smBar = mk("div", "sm-bar");
+      var smFill = mk("div", "sm-fill");
+      smFill.style.width = smPct + "%";
+      smBar.appendChild(smFill);
+      mb2.appendChild(smBar);
+      card.appendChild(mb2);
+
+      grid.appendChild(card);
+    });
+
+    var tbody = document.getElementById("pods-tbody");
+    tbody.textContent = "";
+    if (podKeys.length === 0) {
+      var trEmpty = mk("tr");
+      var tdEmpty = mk("td", "empty-row", "No active fractional pods scheduled yet — deploy a fractional Pod YAML below to pack multiple workloads per GPU.");
+      tdEmpty.colSpan = 6;
+      trEmpty.appendChild(tdEmpty);
+      tbody.appendChild(trEmpty);
+    } else {
+      podKeys.forEach(function(k) {
+        var p = podsMap[k];
+        var tr = mk("tr");
+        var td1 = mk("td");
+        td1.appendChild(mk("span", "pod-name mono", p.name));
+        tr.appendChild(td1);
+        tr.appendChild(mk("td", "mono", p.gpus.join(", ")));
+        tr.appendChild(mk("td", "mono", p.mems.join(" + ")));
+        tr.appendChild(mk("td", "mono", p.compute + "%"));
+        var td5 = mk("td");
+        td5.appendChild(mk("span", "pill", p.policy));
+        tr.appendChild(td5);
+        var td6 = mk("td");
+        td6.appendChild(mk("span", "muted", "—"));
+        tr.appendChild(td6);
+        tbody.appendChild(tr);
+      });
+    }
+
+    var st = document.getElementById("sync-status");
+    if (st) st.textContent = "Synced /v1/fleet-node · " + new Date().toLocaleTimeString();
+  }
+
+  window.refreshSnapshotNow = function() {
+    fetch("/v1/fleet-node", { cache: "no-store" })
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .then(function(data) { if (data) renderFleetSnapshot(data); })
+      .catch(function() {});
+  };
+
+  function scheduleLoop() {
+    if (timerId) clearInterval(timerId);
+    if (autoRefresh) {
+      timerId = setInterval(window.refreshSnapshotNow, 5000);
+    }
+  }
+
+  window.toggleAutoRefresh = function() {
+    autoRefresh = !autoRefresh;
+    var btn = document.getElementById("autorefresh-btn");
+    var lbl = document.getElementById("autorefresh-label");
+    btn.setAttribute("aria-pressed", autoRefresh ? "true" : "false");
+    btn.className = autoRefresh ? "btn btn-active" : "btn";
+    lbl.textContent = autoRefresh ? "Auto-Refresh: 5s ON" : "Auto-Refresh: PAUSED";
+    scheduleLoop();
+  };
+
+  window.copyCode = function(id, btn) {
+    var el = document.getElementById(id);
+    if (!el || !navigator.clipboard) return;
+    var prev = btn.textContent;
+    navigator.clipboard.writeText(el.textContent).then(function() {
+      btn.textContent = "Copied!";
+      setTimeout(function() { btn.textContent = prev; }, 1600);
+    });
+  };
+
+  scheduleLoop();
+})();
+</script>
+</body>
+</html>`

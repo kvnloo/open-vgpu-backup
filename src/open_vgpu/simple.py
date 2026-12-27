@@ -79,6 +79,8 @@ def quickstart(state_dir: Path, *, extension_socket: str = DEFAULT_EXTENSION_SOC
         "extension": ext,
         "next_steps": [
             "Slice any NVIDIA GPU to an exact VRAM cap: open-vgpu slice run --gpu 0 --mem 12g -- python3 train.py",
+            "Open local fractional-GPU UI console: open-vgpu ui",
+            "Sync node to live shareable fleet dashboard: open-vgpu link",
             "Serve a local model: open-vgpu --allocation-authority standalone serve-model --gpu 0 --engine vllm --model-dir /srv/models/model --port 18000",
             "Split a MIG GPU: open-vgpu --allocation-authority standalone mig split --gpu 0 --profiles 3g.20gb,3g.20gb",
             "Unlock Nodus Fabric (Dual Green Contexts, VMM ballooning & idle payouts): open-vgpu share on --token nodus_et_...",

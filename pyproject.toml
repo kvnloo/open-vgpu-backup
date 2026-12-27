@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "open-vgpu"
-version = "0.3.2"
+version = "0.3.3"
 description = "Sub-GPU virtualization and fractional memory scheduling for AI workloads on Kubernetes, Docker, and bare-metal Linux"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,7 +31,7 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://data-center.nodus-compute.ai"
+Homepage = "https://vgpu.nodus-compute.ai"
 Repository = "https://github.com/nodus-compute/open-vgpu"
 Documentation = "https://github.com/nodus-compute/open-vgpu#readme"
 Research = "https://research.nodus-compute.ai"

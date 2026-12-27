@@ -284,3 +284,27 @@ def resolve_entitlement(
     if license_warning:
         out["license_warning"] = license_warning
     return out
+
+
+def resolve_tier(
+    state_dir: Path,
+    *,
+    gpu_count: int = 0,
+    now_unix: float | None = None,
+    system_license_path: Path = DEFAULT_SYSTEM_LICENSE_PATH,
+    pubkey_hex: str = NODUS_ENTERPRISE_ROOT_PUBKEY_HEX,
+) -> str:
+    """Resolve short canonical tier identifier ('oss' | 'fabric_shared' | 'fabric_enterprise')."""
+    ent = resolve_entitlement(
+        Path(state_dir),
+        gpu_count=gpu_count,
+        now_unix=now_unix,
+        system_license_path=system_license_path,
+        pubkey_hex=pubkey_hex,
+    )
+    raw = ent.get("tier", "open_vgpu_core")
+    if raw == "nodus_fabric_enterprise":
+        return "fabric_enterprise"
+    if raw == "nodus_fabric_free_sharing":
+        return "fabric_shared"
+    return "oss"
