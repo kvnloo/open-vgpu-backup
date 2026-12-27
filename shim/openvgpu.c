@@ -256,15 +256,21 @@ static int my_slot(void) {
 
 static uint64_t shared_sum(int dev, int reap) {
     uint64_t s = 0;
+    int me = getpid();
     for (int i = 0; i < NSLOT; i++) {
-        int pid = LOAD(shr->s[i].pid);
+        struct shslot *slot = &shr->s[i];
+        int pid = LOAD(slot->pid);
         if (!pid) continue;
-        if (i != shr_me && reap && !alive(pid)) {
-            for (int d = 0; d < MAXDEV; d++) __atomic_store_n(&shr->s[i].used[d], 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&shr->s[i].pid, 0, __ATOMIC_RELEASE);
+        if (pid != me && !alive(pid)) {
+            if (reap) {
+                for (int d = 0; d < MAXDEV; d++) __atomic_store_n(&slot->used[d], 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&slot->pid, 0, __ATOMIC_RELEASE);
+            }
             continue;
         }
-        s += LOAD(shr->s[i].used[dev]);
+        uint64_t used = LOAD(slot->used[dev]);
+        /* A reporting reader can race with a writer reusing the slot. */
+        if (reap || LOAD(slot->pid) == pid) s += used;
     }
     return s;
 }
@@ -294,12 +300,11 @@ static int take_room(int dev, uint64_t n, const char *what) {
             if (lim && reserve_b + cur + n > lim) { ok = 0; break; }
         } while (!__atomic_compare_exchange_n(&used_b[dev], &cur, cur + n, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     }
-    if (!ok) {
+    if (!ok && log_lvl >= 1) {
         vlog(1, "%s of %llu MiB refused on device %d: %llu of %llu MiB used", what, (unsigned long long)(n >> 20), dev,
              (unsigned long long)(vused(dev) >> 20), (unsigned long long)(lim >> 20));
-        return 0;
     }
-    return 1;
+    return ok;
 }
 
 static void give_room(int dev, uint64_t n) {

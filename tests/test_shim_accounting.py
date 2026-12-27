@@ -20,6 +20,7 @@ typedef unsigned long long P;
 static P next = 1ULL << 32;
 static P take(size_t n) { return __atomic_fetch_add(&next, n + 4096, __ATOMIC_RELAXED); }
 int cuCtxGetDevice(int *d) { *d = 0; return 0; }
+int cuMemGetInfo_v2(size_t *free, size_t *total) { *free = *total = 4ULL << 30; return 0; }
 int cuMemAlloc_v2(P *p, size_t n) { *p = take(n); return 0; }
 int cuMemFree_v2(P p) { return 0; }
 int cuMemCreate(P *h, size_t n, const void *prop, P flags) { *h = take(0); return 0; }
@@ -29,13 +30,30 @@ int cuMemUnmap(P p, size_t n) { return 0; }
 int cuDevicePrimaryCtxReset_v2(int dev) { return 0; }
 """
 
+FAKE_NVML = r"""
+typedef struct { unsigned long long total, free, used; } Memory;
+typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } MemoryV2;
+int nvmlDeviceGetIndex(void *dev, unsigned *index) { *index = 0; return 0; }
+int nvmlDeviceGetMemoryInfo(void *dev, Memory *mem) {
+    *mem = (Memory){4ULL << 30, 4ULL << 30, 0};
+    return 0;
+}
+int nvmlDeviceGetMemoryInfo_v2(void *dev, MemoryV2 *mem) {
+    *mem = (MemoryV2){mem->version, 4ULL << 30, 0, 4ULL << 30, 0};
+    return 0;
+}
+"""
+
+
 DRIVER = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 typedef unsigned long long P;
@@ -53,10 +71,65 @@ static void *worker(void *arg) {
     return arg;
 }
 
+typedef struct { P total, free, used; } Memory;
+typedef struct { unsigned int version; P total, reserved, free, used; } MemoryV2;
+
+static int check_report(void *nvml, size_t expected_used) {
+    size_t total = 0, free = 0;
+    Memory mem = {0};
+    MemoryV2 mem_v2 = {.version = sizeof(MemoryV2) | (2U << 24)};
+    int (*get_nvml)(void *, Memory *) = dlsym(nvml, "nvmlDeviceGetMemoryInfo");
+    int (*get_nvml_v2)(void *, MemoryV2 *) = dlsym(nvml, "nvmlDeviceGetMemoryInfo_v2");
+    int ret = 0;
+    if (F("cuMemGetInfo_v2", size_t *, size_t *)(&free, &total) ||
+        total != 1024 * MIB || free != total - expected_used) {
+        fprintf(stderr, "CUDA: total=%zu free=%zu, expected used=%zu bytes\n", total, free, expected_used);
+        ret = 1;
+    }
+    if (get_nvml(NULL, &mem) || mem.total != 1024 * MIB ||
+        mem.free != mem.total - expected_used || mem.used != expected_used) {
+        fprintf(stderr, "NVML v1: used=%llu, expected used=%zu bytes\n", mem.used, expected_used);
+        ret = 1;
+    }
+    if (get_nvml_v2(NULL, &mem_v2) || mem_v2.total != 1024 * MIB ||
+        mem_v2.free != mem_v2.total - expected_used || mem_v2.used != expected_used) {
+        fprintf(stderr, "NVML v2: used=%llu, expected used=%zu bytes\n", mem_v2.used, expected_used);
+        ret = 1;
+    }
+    return ret;
+}
+
+static int check_after_sigkill(void) {
+    void *nvml = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+    int ready[2];
+    if (!nvml || socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return 2;
+    pid_t child = fork();
+    if (child < 0) return 2;
+    if (!child) {
+        close(ready[0]);
+        if (!fits(768 * MIB) || write(ready[1], "1", 1) != 1) _exit(2);
+        char byte;
+        /* EOF also lets the child exit if the reporting process fails. */
+        _exit(read(ready[1], &byte, 1) < 0 ? 2 : 0);
+    }
+    close(ready[1]);
+    char byte;
+    int result = read(ready[0], &byte, 1) == 1 ? check_report(nvml, 832 * MIB) : 2;
+    int killed = kill(child, SIGKILL);
+    close(ready[0]);
+    if (killed) return 2;
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 2;
+
+    /* Query first, before any allocation can clean the shared ledger. */
+    return result | check_report(nvml, 64 * MIB);
+}
+
 int main(int argc, char **argv) {
     lib = dlopen("libcuda.so.1", RTLD_NOW);
     pthread_barrier_init(&start, NULL, 16);
     P p, h;
+    if (!strcmp(argv[1], "sigkill")) return check_after_sigkill();
     if (!strcmp(argv[1], "reset")) {             /* the reset frees cuMemAlloc memory, not VMM handles */
         alloc(&p, 512 * MIB);
         F("cuMemCreate", P *, size_t, const void *, P)(&h, 512 * MIB, NULL, 0);
@@ -127,11 +200,16 @@ class TestShimAccounting(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         d = Path(cls.tmp.name)
         (d / "fake.c").write_text(FAKE_CUDA)
+        (d / "fake_nvml.c").write_text(FAKE_NVML)
         (d / "driver.c").write_text(DRIVER)
         shim = Path(os.environ.get("OPENVGPU_SHIM", d / "libopenvgpu.so"))
         if "OPENVGPU_SHIM" not in os.environ:
             subprocess.run(["sh", str(ROOT / "shim" / "build.sh"), str(d)], check=True, capture_output=True)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", str(d / "libcuda.so.1"), str(d / "fake.c")], check=True)
+        subprocess.run(
+            ["gcc", "-shared", "-fPIC", "-o", str(d / "libnvidia-ml.so.1"), str(d / "fake_nvml.c")],
+            check=True,
+        )
         subprocess.run(["gcc", "-o", str(d / "driver"), str(d / "driver.c"), "-ldl", "-lpthread"], check=True)
         cls.env = {**os.environ, "LD_PRELOAD": str(shim), "LD_LIBRARY_PATH": str(d), "VGPU_MEM_LIMIT_MB": str(CAP_MIB)}
         cls.driver = str(d / "driver")
@@ -147,6 +225,11 @@ class TestShimAccounting(unittest.TestCase):
         for case in ("reset", "unmap", "unmap-gap", "host"):
             with self.subTest(case=case):
                 self.assertEqual(self.run_case(case).returncode, 0, f"{case}: a full-cap allocation was refused afterwards")
+
+    def test_shared_memory_reports_recover_after_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            result = self.run_case("sigkill", VGPU_SHARED=str(Path(td) / "cap"), VGPU_RESERVE="64m")
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_shared_cap_holds_across_threads_and_forked_workers(self) -> None:
         for case in ("threads", "fork"):
