@@ -31,6 +31,7 @@ typedef unsigned long long CUdeviceptr;
 typedef unsigned long long CUmemHandle;
 typedef unsigned long long cuuint64_t;
 typedef void *CUstream;
+typedef void *CUcontext;
 typedef void *CUpool;
 typedef int nvmlReturn_t;
 typedef void *nvmlDevice_t;
@@ -41,7 +42,11 @@ typedef struct { unsigned int version; unsigned long long total, reserved, free,
 #define CUDA_ERROR_OUT_OF_MEMORY 2
 #define CUDA_ERROR_NOT_INITIALIZED 3
 #define PTDS_FLAG (1ULL << 1)
+#define ANY_STREAM_MODE -1
 #define LOC_DEVICE 1
+#define LOC_DEVICE_LOCALITY_DOMAIN 6
+#define POOL_ATTR_LOCATION_ID 11
+#define POOL_ATTR_LOCATION_TYPE 12
 #define MAXDEV 16
 #define NSLOT 128
 #define NB 4096
@@ -82,6 +87,12 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
     X(cuMemFreeAsync_ptsz, "cuMemFreeAsync", 0, 1)                                                                   \
     X(cuMemAllocFromPoolAsync, "cuMemAllocFromPoolAsync", 0, 0)                                                      \
     X(cuMemAllocFromPoolAsync_ptsz, "cuMemAllocFromPoolAsync", 0, 1)                                                 \
+    X(cuMemPoolCreate, "cuMemPoolCreate", 11020, ANY_STREAM_MODE)                                                   \
+    X(cuMemPoolDestroy, "cuMemPoolDestroy", 11020, ANY_STREAM_MODE)                                                 \
+    X(cuDeviceGetDefaultMemPool, "cuDeviceGetDefaultMemPool", 11020, ANY_STREAM_MODE)                               \
+    X(cuDeviceGetMemPool, "cuDeviceGetMemPool", 11020, ANY_STREAM_MODE)                                             \
+    X(cuMemGetDefaultMemPool, "cuMemGetDefaultMemPool", 13000, ANY_STREAM_MODE)                                     \
+    X(cuMemGetMemPool, "cuMemGetMemPool", 13000, ANY_STREAM_MODE)                                                   \
     X(cuMemCreate, "cuMemCreate", 0, 0)                                                                              \
     X(cuMemRelease, "cuMemRelease", 0, 0)                                                                            \
     X(cuMemMap, "cuMemMap", 0, 0)                                                                                    \
@@ -101,7 +112,18 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
     X(nvmlDeviceGetMemoryInfo_v2, "", 0, 0)
 
 #define ENUM(n, b, v, p) F_##n,
-enum { HOOKS(ENUM) F_cuCtxGetDevice, F_nvmlDeviceGetIndex, F_N };
+enum {
+    HOOKS(ENUM)
+    F_cuCtxGetDevice,
+    F_cuCtxPushCurrent_v2,
+    F_cuCtxPopCurrent_v2,
+    F_cuStreamGetDevice,
+    F_cuStreamGetCtx,
+    F_cuStreamGetCtx_v2,
+    F_cuMemPoolGetAttribute,
+    F_nvmlDeviceGetIndex,
+    F_N
+};
 
 struct fn { const char *name, *base; int minver, ptsz; void *hook; void *real; };
 static struct fn F[F_N];
@@ -318,7 +340,7 @@ static int cur_dev(void) {
 
 /* Pre-allocated freelist pool avoids hot-path malloc/free overhead */
 struct ent { uint64_t key, size, aux; int dev, refs; struct ent *next; };
-static struct ent *t_ptr[NB], *t_handle[NB], *t_map[NB];
+static struct ent *t_ptr[NB], *t_handle[NB], *t_map[NB], *t_pool[NB];
 static struct ent ent_pool[8192];
 static struct ent *ent_free;
 static int ent_pool_used;
@@ -364,14 +386,17 @@ static int drop(struct ent **t, uint64_t k, struct ent *out) {
 
 #define NEED(IDX) if (!real(IDX)) return CUDA_ERROR_NOT_INITIALIZED
 
-#define ALLOC_BODY(IDX, DEV, SIZE, PTR, CALL)                                                                        \
-    init(); NEED(IDX);                                                                                               \
-    int dev_ = (DEV); uint64_t n_ = (SIZE);                                                                          \
-    if (!take_room(dev_, n_, F[IDX].name)) return CUDA_ERROR_OUT_OF_MEMORY;                                          \
-    CUresult r_ = (CALL);                                                                                            \
-    if (r_ != CUDA_SUCCESS) { give_room(dev_, n_); return r_; }                                                      \
-    pthread_mutex_lock(&mu); put(t_ptr, (uint64_t)(PTR), n_, dev_, 0); pthread_mutex_unlock(&mu);                    \
+#define ALLOC_ON_DEVICE(IDX, DEV, SIZE, PTR, CALL)                                                                  \
+    int dev_ = (DEV); uint64_t n_ = (SIZE);                                                                         \
+    if (!take_room(dev_, n_, F[IDX].name)) return CUDA_ERROR_OUT_OF_MEMORY;                                         \
+    CUresult r_ = (CALL);                                                                                           \
+    if (r_ != CUDA_SUCCESS) { give_room(dev_, n_); return r_; }                                                     \
+    pthread_mutex_lock(&mu); put(t_ptr, (uint64_t)(PTR), n_, dev_, 0); pthread_mutex_unlock(&mu);                   \
     return r_;
+
+#define ALLOC_BODY(IDX, DEV, SIZE, PTR, CALL)                                                                       \
+    init(); NEED(IDX);                                                                                              \
+    ALLOC_ON_DEVICE(IDX, DEV, SIZE, PTR, CALL)
 
 typedef CUresult (*alloc_fn)(CUdeviceptr *, size_t);
 typedef CUresult (*free_fn)(CUdeviceptr);
@@ -387,19 +412,134 @@ VIS CUresult cuMemAlloc_v2(CUdeviceptr *p, size_t n) {
 VIS CUresult cuMemAllocManaged(CUdeviceptr *p, size_t n, unsigned flags) {
     ALLOC_BODY(F_cuMemAllocManaged, cur_dev(), n, *p, ((managed_fn)real(F_cuMemAllocManaged))(p, n, flags))
 }
+static CUresult stream_device(CUstream stream, CUdevice *dev) {
+    CUresult (*ctx_device)(CUdevice *) = real(F_cuCtxGetDevice);
+    if (!ctx_device) return CUDA_ERROR_NOT_INITIALIZED;
+    /* NULL, CU_STREAM_LEGACY and CU_STREAM_PER_THREAD use the caller's context. */
+    if ((uintptr_t)stream <= 2) return ctx_device(dev);
+
+    CUresult (*get_device)(CUstream, CUdevice *) = real(F_cuStreamGetDevice);
+    if (get_device) return get_device(stream, dev);
+
+    CUresult (*get_ctx)(CUstream, CUcontext *) = real(F_cuStreamGetCtx);
+    CUresult (*get_ctx_v2)(CUstream, CUcontext *, void **) = real(F_cuStreamGetCtx_v2);
+    CUresult (*push)(CUcontext) = real(F_cuCtxPushCurrent_v2);
+    CUresult (*pop)(CUcontext *) = real(F_cuCtxPopCurrent_v2);
+    if ((!get_ctx && !get_ctx_v2) || !push || !pop) return CUDA_ERROR_NOT_INITIALIZED;
+
+    CUcontext ctx;
+    void *green_ctx;
+    CUresult r = get_ctx_v2 ? get_ctx_v2(stream, &ctx, &green_ctx) : get_ctx(stream, &ctx);
+    if (r != CUDA_SUCCESS) return r;
+    r = push(ctx);
+    if (r != CUDA_SUCCESS) return r;
+    r = ctx_device(dev);
+    CUresult restored = pop(&ctx);
+    return restored == CUDA_SUCCESS ? r : restored;
+}
+
+static void remember_pool(CUpool pool, CUdevice dev) {
+    pthread_mutex_lock(&mu);
+    struct ent *entry = find(t_pool, (uintptr_t)pool);
+    if (entry) entry->dev = dev;
+    else put(t_pool, (uintptr_t)pool, 0, dev, 0);
+    pthread_mutex_unlock(&mu);
+}
+
+VIS CUresult cuMemPoolCreate(CUpool *pool, const void *props) {
+    init(); NEED(F_cuMemPoolCreate);
+    CUresult (*create)(CUpool *, const void *) = real(F_cuMemPoolCreate);
+    CUresult r = create(pool, props);
+    if (r == CUDA_SUCCESS) {
+        /* CUmemPoolProps starts with two enums and a CUmemLocation. */
+        int location[2];
+        memcpy(location, (const char *)props + 2 * sizeof(int), sizeof location);
+        if (location[0] == LOC_DEVICE) remember_pool(*pool, location[1]);
+    }
+    return r;
+}
+
+VIS CUresult cuMemPoolDestroy(CUpool pool) {
+    init(); NEED(F_cuMemPoolDestroy);
+    CUresult (*destroy)(CUpool) = real(F_cuMemPoolDestroy);
+    pthread_mutex_lock(&mu);
+    CUresult r = destroy(pool);
+    if (r == CUDA_SUCCESS) drop(t_pool, (uintptr_t)pool, NULL);
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+
+static CUresult get_device_pool(int idx, CUpool *pool, CUdevice dev) {
+    init(); NEED(idx);
+    CUresult (*get)(CUpool *, CUdevice) = real(idx);
+    CUresult r = get(pool, dev);
+    if (r == CUDA_SUCCESS) remember_pool(*pool, dev);
+    return r;
+}
+
+VIS CUresult cuDeviceGetDefaultMemPool(CUpool *pool, CUdevice dev) {
+    return get_device_pool(F_cuDeviceGetDefaultMemPool, pool, dev);
+}
+
+VIS CUresult cuDeviceGetMemPool(CUpool *pool, CUdevice dev) {
+    return get_device_pool(F_cuDeviceGetMemPool, pool, dev);
+}
+
+static CUresult get_location_pool(int idx, CUpool *pool, int *location, int type) {
+    init(); NEED(idx);
+    CUresult (*get)(CUpool *, int *, int) = real(idx);
+    CUresult r = get(pool, location, type);
+    if (r == CUDA_SUCCESS && location[0] == LOC_DEVICE) remember_pool(*pool, location[1]);
+    return r;
+}
+
+VIS CUresult cuMemGetDefaultMemPool(CUpool *pool, int *location, int type) {
+    return get_location_pool(F_cuMemGetDefaultMemPool, pool, location, type);
+}
+
+VIS CUresult cuMemGetMemPool(CUpool *pool, int *location, int type) {
+    return get_location_pool(F_cuMemGetMemPool, pool, location, type);
+}
+
+static int pool_device(CUpool pool, CUdevice *dev) {
+    pthread_mutex_lock(&mu);
+    struct ent *entry = find(t_pool, (uintptr_t)pool);
+    int known = entry != NULL;
+    if (known) *dev = entry->dev;
+    pthread_mutex_unlock(&mu);
+    if (known) return 1;
+
+    /* Newer drivers can identify pools obtained outside the interposed APIs. */
+    int type;
+    CUresult (*get_attr)(CUpool, int, void *) = real(F_cuMemPoolGetAttribute);
+    return get_attr && get_attr(pool, POOL_ATTR_LOCATION_TYPE, &type) == CUDA_SUCCESS &&
+           (type == LOC_DEVICE || type == LOC_DEVICE_LOCALITY_DOMAIN) &&
+           get_attr(pool, POOL_ATTR_LOCATION_ID, dev) == CUDA_SUCCESS;
+}
+
+/* Resolve the owner before reserving memory or calling the allocator. */
+#define ASYNC_ALLOC_BODY(IDX, POOL, STREAM, SIZE, PTR, CALL)                                                        \
+    init(); NEED(IDX);                                                                                              \
+    CUdevice device;                                                                                                \
+    if (!(POOL) || !pool_device((POOL), &device)) {                                                                 \
+        CUresult result = stream_device((STREAM), &device);                                                         \
+        if (result != CUDA_SUCCESS) return result;                                                                  \
+    }                                                                                                               \
+    ALLOC_ON_DEVICE(IDX, device, SIZE, PTR, CALL)
+
 VIS CUresult cuMemAllocAsync(CUdeviceptr *p, size_t n, CUstream s) {
-    ALLOC_BODY(F_cuMemAllocAsync, cur_dev(), n, *p, ((async_fn)real(F_cuMemAllocAsync))(p, n, s))
+    ASYNC_ALLOC_BODY(F_cuMemAllocAsync, NULL, s, n, *p, ((async_fn)real(F_cuMemAllocAsync))(p, n, s))
 }
 VIS CUresult cuMemAllocAsync_ptsz(CUdeviceptr *p, size_t n, CUstream s) {
-    ALLOC_BODY(F_cuMemAllocAsync_ptsz, cur_dev(), n, *p, ((async_fn)real(F_cuMemAllocAsync_ptsz))(p, n, s))
+    ASYNC_ALLOC_BODY(F_cuMemAllocAsync_ptsz, NULL, s, n, *p, ((async_fn)real(F_cuMemAllocAsync_ptsz))(p, n, s))
 }
 VIS CUresult cuMemAllocFromPoolAsync(CUdeviceptr *p, size_t n, CUpool pool, CUstream s) {
-    ALLOC_BODY(F_cuMemAllocFromPoolAsync, cur_dev(), n, *p,
-               ((pool_fn)real(F_cuMemAllocFromPoolAsync))(p, n, pool, s))
+    ASYNC_ALLOC_BODY(F_cuMemAllocFromPoolAsync, pool, s, n, *p,
+                     ((pool_fn)real(F_cuMemAllocFromPoolAsync))(p, n, pool, s))
 }
 VIS CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *p, size_t n, CUpool pool, CUstream s) {
-    ALLOC_BODY(F_cuMemAllocFromPoolAsync_ptsz, cur_dev(), n, *p,
-               ((pool_fn)real(F_cuMemAllocFromPoolAsync_ptsz))(p, n, pool, s))
+    ASYNC_ALLOC_BODY(F_cuMemAllocFromPoolAsync_ptsz, pool, s, n, *p,
+                     ((pool_fn)real(F_cuMemAllocFromPoolAsync_ptsz))(p, n, pool, s))
 }
 
 VIS CUresult cuMemAllocPitch_v2(CUdeviceptr *p, size_t *pitch, size_t w, size_t h, unsigned elem) {
@@ -738,7 +878,8 @@ static CUresult swap_proc(const char *sym, void **pfn, int ver, cuuint64_t flags
     if (sym) {
         for (int i = 0; i < F_N; i++) {
             if (!F[i].hook || !F[i].base[0]) continue;
-            if (!strcmp(F[i].base, sym) && F[i].ptsz == ptsz && ver >= F[i].minver) {
+            if (!strcmp(F[i].base, sym) &&
+                (F[i].ptsz == ANY_STREAM_MODE || F[i].ptsz == ptsz) && ver >= F[i].minver) {
                 set_real(i, p);
                 *pfn = F[i].hook;
                 return r;
@@ -811,7 +952,17 @@ static void after_fork_child(void) {
 }
 
 #define ROW(n, b, v, p) {#n, b, v, p, (void *)n, 0},
-static struct fn F[F_N] = {HOOKS(ROW){"cuCtxGetDevice", "", 0, 0, 0, 0}, {"nvmlDeviceGetIndex", "", 0, 0, 0, 0}};
+static struct fn F[F_N] = {
+    HOOKS(ROW)
+    [F_cuCtxGetDevice] = {"cuCtxGetDevice", "", 0, 0, NULL, NULL},
+    [F_cuCtxPushCurrent_v2] = {"cuCtxPushCurrent_v2", "", 0, 0, NULL, NULL},
+    [F_cuCtxPopCurrent_v2] = {"cuCtxPopCurrent_v2", "", 0, 0, NULL, NULL},
+    [F_cuStreamGetDevice] = {"cuStreamGetDevice", "", 0, 0, NULL, NULL},
+    [F_cuStreamGetCtx] = {"cuStreamGetCtx", "", 0, 0, NULL, NULL},
+    [F_cuStreamGetCtx_v2] = {"cuStreamGetCtx_v2", "", 0, 0, NULL, NULL},
+    [F_cuMemPoolGetAttribute] = {"cuMemPoolGetAttribute", "", 0, 0, NULL, NULL},
+    [F_nvmlDeviceGetIndex] = {"nvmlDeviceGetIndex", "", 0, 0, NULL, NULL},
+};
 
 static void real_init(void) {
     const char *e;
