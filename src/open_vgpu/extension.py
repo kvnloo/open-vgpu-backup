@@ -144,7 +144,7 @@ def prepare_connect(
         "bridge_token_file": str(bridge_token_path),
         "bootstrap_token_file": str(bootstrap_path),
         "nodusd_env_file": str(env_path),
-        "console_url": "https://data-center.nodus-compute.ai",
+        "console_url": "https://vgpu.nodus-compute.ai",
         "install_fabric_command": install_cmd,
     }
     tmp = handoff_path.with_suffix(".tmp")

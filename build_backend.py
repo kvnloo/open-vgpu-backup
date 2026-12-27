@@ -10,7 +10,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 NAME = "open_vgpu"
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 DIST = f"{NAME}-{VERSION}.dist-info"
 
 
@@ -48,10 +48,10 @@ METADATA = f"""Metadata-Version: 2.1
 Name: open-vgpu
 Version: {VERSION}
 Summary: Sub-GPU virtualization and fractional memory scheduling for AI workloads on Kubernetes, Docker, and bare-metal Linux
-Home-page: https://data-center.nodus-compute.ai
+Home-page: https://vgpu.nodus-compute.ai
 Author: Nodus Compute
 License: Apache-2.0
-Project-URL: Homepage, https://data-center.nodus-compute.ai
+Project-URL: Homepage, https://vgpu.nodus-compute.ai
 Project-URL: Repository, https://github.com/nodus-compute/open-vgpu
 Project-URL: Documentation, https://github.com/nodus-compute/open-vgpu#readme
 Project-URL: Research, https://research.nodus-compute.ai
@@ -101,6 +101,35 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     writer.writerow((f"{DIST}/RECORD", "", ""))
     files[f"{DIST}/RECORD"] = record.getvalue().encode()
     filename = f"{NAME}-{VERSION}-py3-none-any.whl"
+    target = Path(wheel_directory)
+    target.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target / filename, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for path, content in sorted(files.items()):
+            info = zipfile.ZipInfo(path, date_time=(2026, 1, 1, 0, 0, 0))
+            info.external_attr = 0o100644 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, content)
+    return filename
+
+
+def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    files = {
+        f"{NAME}.pth": f"{ROOT / 'src'}\n".encode("utf-8"),
+        f"{DIST}/METADATA": METADATA.encode("utf-8"),
+        f"{DIST}/WHEEL": b"Wheel-Version: 1.0\nGenerator: nodus-stdlib-build\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        f"{DIST}/entry_points.txt": b"[console_scripts]\n" + b"".join(
+            f"{c} = {t}\n".encode() for c, t in SCRIPTS.items()),
+        f"{DIST}/LICENSE": (ROOT / "LICENSE").read_bytes(),
+        f"{DIST}/PROVENANCE.json": (ROOT / "PROVENANCE.json").read_bytes(),
+    }
+    record = io.StringIO(newline="")
+    writer = csv.writer(record, lineterminator="\n")
+    for path, content in sorted(files.items()):
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+        writer.writerow((path, "sha256=" + digest, len(content)))
+    writer.writerow((f"{DIST}/RECORD", "", ""))
+    files[f"{DIST}/RECORD"] = record.getvalue().encode()
+    filename = f"{NAME}-{VERSION}-0.editable-py3-none-any.whl"
     target = Path(wheel_directory)
     target.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target / filename, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:

@@ -1,7 +1,7 @@
 # Default values for open-vgpu Kubernetes Device Plugin.
 image:
   repository: ghcr.io/nodus-compute/open-vgpu-k8s-plugin
-  tag: "0.3.2"
+  tag: "0.3.3"
   pullPolicy: IfNotPresent
 
 # Number of virtual GPU slices advertised per physical GPU (1-16).
@@ -48,3 +48,17 @@ webhook:
 # Optional Kubernetes 1.32+ Dynamic Resource Allocation (DRA) DeviceClass & ResourceSlice advertisement.
 dra:
   enabled: false
+
+# Built-in HTTP bind port for Prometheus /metrics, /v1/fleet-node, and the :9400/ui operator console (0 disables).
+metricsPort: 9400
+
+# Opt-out anonymous telemetry heartbeat (zero PII; disable via telemetry.enabled=false or DO_NOT_TRACK=1).
+telemetry:
+  enabled: true
+
+# Optional live fleet sync to https://vgpu.nodus-compute.ai/fleet.
+fleet:
+  hubUrl: "https://vgpu.nodus-compute.ai"
+  writeToken: ""
+  writeTokenSecretName: ""
+  writeTokenSecretKey: "write-token"

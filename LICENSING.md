@@ -23,7 +23,7 @@
 Like CNCF, LLVM, and major open-core infrastructure projects, we use a lightweight Apache-style CLA ([CLA.md](CLA.md)) where **contributors keep full copyright ownership** of their work while granting Nodus Compute clear rights to maintain `open-vgpu` under Apache-2.0 alongside `Nodus Fabric`.
 
 ### How do we upgrade from `open-vgpu` to `Nodus Fabric`?
-- **Startups & AI teams (Free Idle-Sharing Tier):** Sign up at [data-center.nodus-compute.ai](https://data-center.nodus-compute.ai) and run:
+- **Startups & AI teams (Free Idle-Sharing Tier):** Sign up at [vgpu.nodus-compute.ai](https://vgpu.nodus-compute.ai) and run:
   ```sh
   open-vgpu share on --token nodus_et_...
   ```

@@ -162,6 +162,7 @@ class OpenVGPUManager:
                 "name": name or sid,
                 "gpu_index": gpu_index,
                 "mem_limit_mb": mem_limit_mb,
+                "gpu_total_mb": total,
                 "shared_path": str(sdir / "shared.shm"),
                 "state": "reserved",
                 "created_at": time.time(),

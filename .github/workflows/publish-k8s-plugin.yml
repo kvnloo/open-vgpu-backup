@@ -26,17 +26,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
+      - name: Compute Docker image tags
+        id: meta
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/nodus-compute/open-vgpu-k8s-plugin"
+          {
+            echo "tags<<EOF"
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              VERSION="${GITHUB_REF#refs/tags/v}"
+              echo "${IMAGE}:${VERSION}"
+              echo "${IMAGE}:latest"
+            else
+              echo "${IMAGE}:edge"
+              echo "${IMAGE}:sha-${GITHUB_SHA::12}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: integrations/k8s-device-plugin/Dockerfile
           push: true
-          tags: |
-            ghcr.io/nodus-compute/open-vgpu-k8s-plugin:latest
-            ghcr.io/nodus-compute/open-vgpu-k8s-plugin:0.3.2
-            ghcr.io/nodus-compute/open-vgpu-k8s-plugin:0.3.1
-            ghcr.io/nodus-compute/open-vgpu-k8s-plugin:0.3.0
+          tags: ${{ steps.meta.outputs.tags }}
       - name: Package & push OCI Helm Chart to ghcr.io/nodus-compute/charts/open-vgpu
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

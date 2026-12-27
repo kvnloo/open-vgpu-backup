@@ -23,6 +23,7 @@ jobs:
       run_go: ${{ steps.native.outputs.run_go }}
       run_rust: ${{ steps.native.outputs.run_rust }}
       run_helm: ${{ steps.native.outputs.run_helm }}
+      run_web: ${{ steps.native.outputs.run_web }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,11 +45,13 @@ jobs:
             echo "run_go=true" >> "$GITHUB_OUTPUT"
             echo "run_rust=true" >> "$GITHUB_OUTPUT"
             echo "run_helm=true" >> "$GITHUB_OUTPUT"
+            echo "run_web=true" >> "$GITHUB_OUTPUT"
           else
             CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
             echo "$CHANGED" | grep -q '^integrations/k8s-device-plugin/' && echo "run_go=true" >> "$GITHUB_OUTPUT" || echo "run_go=false" >> "$GITHUB_OUTPUT"
             echo "$CHANGED" | grep -q '^rust/' && echo "run_rust=true" >> "$GITHUB_OUTPUT" || echo "run_rust=false" >> "$GITHUB_OUTPUT"
             echo "$CHANGED" | grep -qE '^(charts|deploy)/|^\.github/workflows/ci\.yml$' && echo "run_helm=true" >> "$GITHUB_OUTPUT" || echo "run_helm=false" >> "$GITHUB_OUTPUT"
+            echo "$CHANGED" | grep -qE '^web/|^\.github/workflows/ci\.yml$' && echo "run_web=true" >> "$GITHUB_OUTPUT" || echo "run_web=false" >> "$GITHUB_OUTPUT"
           fi
 
   test:
@@ -137,9 +140,21 @@ jobs:
       - name: Validate example Kubernetes manifests
         run: kubeconform -strict -summary -verbose deploy/examples/workloads.yaml
 
+  test-web:
+    needs: scope
+    if: needs.scope.outputs.run_web == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run vgpu.nodus-compute.ai Edge Worker & SQLite DO tests
+        run: node --test web/vgpu-site/tests/worker.test.mjs
+
   ci-ok:
     name: ci-ok
-    needs: [scope, test, test-k8s-go, test-rust, lint-helm]
+    needs: [scope, test, test-k8s-go, test-rust, lint-helm, test-web]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -150,7 +165,8 @@ jobs:
             "test:${{ needs.test.result }}:allow-skip" \
             "test-k8s-go:${{ needs.test-k8s-go.result }}:allow-skip" \
             "test-rust:${{ needs.test-rust.result }}:allow-skip" \
-            "lint-helm:${{ needs.lint-helm.result }}:allow-skip"; do
+            "lint-helm:${{ needs.lint-helm.result }}:allow-skip" \
+            "test-web:${{ needs.test-web.result }}:allow-skip"; do
             name="${pair%%:*}"
             rest="${pair#*:}"
             res="${rest%%:*}"

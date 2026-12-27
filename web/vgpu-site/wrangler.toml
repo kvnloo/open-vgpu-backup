@@ -1,0 +1,20 @@
+name = "open-vgpu-site"
+main = "src/worker.mjs"
+compatibility_date = "2025-02-01"
+workers_dev = true
+
+# Production custom domain route for https://vgpu.nodus-compute.ai
+# routes = [
+#   { pattern = "vgpu.nodus-compute.ai", custom_domain = true }
+# ]
+
+# Configure operator admin token out-of-band via Wrangler secrets (never commit secrets):
+#   wrangler secret put ADMIN_BEARER_TOKEN
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "OpenVGPUHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OpenVGPUHub"]

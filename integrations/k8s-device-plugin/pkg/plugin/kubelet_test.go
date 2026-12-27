@@ -109,7 +109,7 @@ func recvHealth(t *testing.T, s pluginapi.DevicePlugin_ListAndWatchClient) map[s
 }
 
 func TestKubeletRegisterListAndAllocate(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketTempDir(t)
 	kubelet := startFakeKubelet(t, dir)
 	srv, kp, stop := startKubeletPlugin(t, dir)
 
@@ -179,7 +179,7 @@ func TestKubeletRegisterListAndAllocate(t *testing.T) {
 }
 
 func TestKubeletPluginWaitsForKubelet(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketTempDir(t)
 	// A socket file left by a killed plugin must not stop the new one.
 	if err := os.WriteFile(filepath.Join(dir, KubeletSocketName), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -190,7 +190,7 @@ func TestKubeletPluginWaitsForKubelet(t *testing.T) {
 }
 
 func TestKubeletRestartRegistersAgain(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketTempDir(t)
 	first := startFakeKubelet(t, dir)
 	_, kp, _ := startKubeletPlugin(t, dir)
 	first.waitRegister(t)
