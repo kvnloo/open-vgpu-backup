@@ -116,7 +116,7 @@ func main() {
 	defer stop()
 
 	if *metricsAddr != "" {
-		ms := &http.Server{Addr: *metricsAddr, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
+		ms := &http.Server{Addr: *metricsAddr, Handler: srv.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			<-ctx.Done()
 			_ = ms.Close()
@@ -124,7 +124,7 @@ func main() {
 		go func() { _ = ms.ListenAndServe() }()
 	}
 	if *webhookAddr != "" {
-		ws := &http.Server{Addr: *webhookAddr, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
+		ws := &http.Server{Addr: *webhookAddr, Handler: srv.WebhookHandler(), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			<-ctx.Done()
 			_ = ws.Close()

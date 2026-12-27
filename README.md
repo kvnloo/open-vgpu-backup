@@ -100,7 +100,7 @@ helm install open-vgpu oci://ghcr.io/nodus-compute/charts/open-vgpu \
 ```
 
 - **Kubelet gRPC Device Plugin (`open-vgpu.ai/gpu`)**: Single-GPU fault isolation (one unhealthy card never takes down sibling GPUs on an 8-GPU node) and automatic re-registration across kubelet restarts.
-- **Arbitrary MB & compute-% pod annotations**: Annotate pods with `open-vgpu.nodus.ai/memory-mb: "12288"` and topology policy (`binpack`, `spread`, NVLink, NUMA) via the mutating webhook.
+- **Arbitrary MB & compute-% pod annotations**: Annotate pods with `open-vgpu.ai/gpumem: "12288"` and topology policy (`binpack`, `spread`, NVLink, NUMA) via the mutating webhook.
 - **Kubernetes 1.32+ DRA & Gang Scheduling**: Native `ResourceSlice` / `DeviceClass` driver plus atomic all-or-nothing multi-GPU `ScheduleGang` for Kueue and Volcano distributed jobs.
 - **Observability**: Built-in Prometheus `/metrics`, read-only `/ui` operator console, and ready-to-import [Grafana dashboard](deploy/grafana/open-vgpu-dashboard.json).
 

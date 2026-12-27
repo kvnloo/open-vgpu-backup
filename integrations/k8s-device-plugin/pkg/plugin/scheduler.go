@@ -26,7 +26,7 @@ type PodGPURequest struct {
 	Count            int
 	MemoryMBPerGPU   uint64 // explicit MiB per GPU (0 when MemoryPctPerGPU > 0)
 	MemoryPctPerGPU  int    // 1..100 (% of allocatable GPU VRAM)
-	ComputePctPerGPU int    // 1..100 (default 100 if omitted)
+	ComputePctPerGPU int    // 1..100, or 0 to reserve no compute share
 	Policy           PlacementPolicy
 	UseGPUType       string
 	UseGPUUUIDs      map[string]bool
@@ -130,7 +130,9 @@ func ParsePodGPURequest(podUID, podName string, limits map[string]string, annota
 		rawCores = first(annotations, "open-vgpu.ai/gpucores", "nvidia.com/gpucores")
 	}
 
-	if rawCount == "" && rawMem == "" && rawMemPct == "" && rawCores == "" {
+	// open-vgpu.ai/gpu on its own asks for device-plugin slices. The kubelet picks their GPU and
+	// limit at Allocate, and env set here would override both with a whole GPU the pod may not hold.
+	if rawMem == "" && rawMemPct == "" && rawCores == "" && first(limits, "nvidia.com/vgpu", "hami.io/vgpu") == "" {
 		return PodGPURequest{}, false, nil
 	}
 
@@ -164,7 +166,7 @@ func ParsePodGPURequest(podUID, podName string, limits map[string]string, annota
 		memPct = 100
 	}
 
-	coresPct := 100
+	coresPct := 0 // no gpucores: no compute share is reserved, the pod shares the GPU
 	if rawCores != "" {
 		c, err := strconv.Atoi(rawCores)
 		if err != nil || c < 1 || c > 100 {
@@ -219,6 +221,10 @@ func parseMiBString(raw string) (uint64, error) {
 		mult = 1024
 	case strings.HasSuffix(s, "mib"), strings.HasSuffix(s, "mi"), strings.HasSuffix(s, "mb"), strings.HasSuffix(s, "m"):
 		s = strings.TrimRight(s, "mib")
+	case strings.HasSuffix(s, "k"):
+		// The API server rewrites a plain limit such as "3000" to "3k" before the webhook sees it.
+		s = strings.TrimSuffix(s, "k")
+		mult = 1000
 	}
 	v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
 	if err != nil {
@@ -304,7 +310,7 @@ func (s *Scheduler) schedulePodLocked(req PodGPURequest) (PodScheduleDecision, e
 	if req.Count < 1 {
 		req.Count = 1
 	}
-	if req.ComputePctPerGPU <= 0 || req.ComputePctPerGPU > 100 {
+	if req.ComputePctPerGPU < 0 || req.ComputePctPerGPU > 100 {
 		req.ComputePctPerGPU = 100
 	}
 	if req.Policy == "" {

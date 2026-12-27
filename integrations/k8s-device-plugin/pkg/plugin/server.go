@@ -200,20 +200,10 @@ func (s *Server) WriteCDISpec(destPath string) error {
 	return os.Rename(tmp, destPath)
 }
 
-// Handler serves /v1/devices, /v1/allocate, /healthz, and Prometheus /metrics.
+// Handler serves everything: the read-only views, /v1/allocate and /mutate-pods. It is for the
+// root-only Unix socket.
 func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
-	mux.HandleFunc("/v1/devices", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"resource": ResourceName,
-			"devices":  s.SnapshotDevices(),
-		})
-	})
+	mux := s.readOnlyMux()
 	mux.HandleFunc("/v1/allocate", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -235,6 +225,39 @@ func (s *Server) Handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(spec)
 	})
 	mux.HandleFunc("/mutate-pods", s.HandleMutatePod)
+	return mux
+}
+
+// MetricsHandler serves what may be read over the network without credentials: /healthz, /metrics,
+// /ui and the JSON views. It cannot allocate or admit anything.
+func (s *Server) MetricsHandler() http.Handler {
+	return s.readOnlyMux()
+}
+
+// WebhookHandler serves the admission webhook and nothing else.
+func (s *Server) WebhookHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/mutate-pods", s.HandleMutatePod)
+	return mux
+}
+
+func (s *Server) readOnlyMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/v1/devices", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"resource": ResourceName,
+			"devices":  s.SnapshotDevices(),
+		})
+	})
 	mux.HandleFunc("/v1/dra/resource-slice", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
