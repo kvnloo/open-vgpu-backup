@@ -58,6 +58,28 @@ static inline uint64_t limit_for(int dev) {
     return dev_limit_b[dev] ? dev_limit_b[dev] : limit_b;
 }
 
+static inline uint64_t add_u64_sat(uint64_t a, uint64_t b) {
+    uint64_t out = 0;
+    return __builtin_add_overflow(a, b, &out) ? UINT64_MAX : out;
+}
+
+static inline int add_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_add_overflow(a, b, out);
+}
+
+static inline int mul_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_mul_overflow(a, b, out);
+}
+
+static inline void sub_u64_atomic_clamp(uint64_t *target, uint64_t n) {
+    uint64_t cur = __atomic_load_n(target, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint64_t next = (cur > n) ? (cur - n) : 0;
+        if (__atomic_compare_exchange_n(target, &cur, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            break;
+    }
+}
+
 struct shslot { int pid, pad; uint64_t used[MAXDEV]; };
 struct shreg { uint32_t magic, nslot; uint64_t limit; struct shslot s[NSLOT]; };
 #define SHMAGIC 0x6f766770
@@ -66,7 +88,9 @@ static int shr_fd = -1, shr_me = -1;
 static pthread_mutex_t shr_mu = PTHREAD_MUTEX_INITIALIZER; /* flock does not exclude threads sharing shr_fd */
 
 typedef void *(*dlsym_t)(void *, const char *);
+#if !defined(__APPLE__)
 HID __attribute__((used)) void *vgpu_real_dlsym = NULL;
+#endif
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 #define LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
@@ -177,13 +201,27 @@ static uint64_t parse_mb(const char *s) {
 }
 
 static dlsym_t real_dlsym(void) {
+#if defined(__APPLE__)
+    return &dlsym;
+#else
     void *p = LOAD(vgpu_real_dlsym);
     if (!p) {
+#if defined(__GLIBC__)
         p = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
         if (!p) p = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        if (!p) p = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
+#else
+        static __thread int resolving;
+        if (!resolving) {
+            resolving = 1;
+            p = dlsym(RTLD_NEXT, "dlsym");
+            resolving = 0;
+        }
+#endif
         __atomic_store_n(&vgpu_real_dlsym, p, __ATOMIC_RELEASE);
     }
     return (dlsym_t)p;
+#endif
 }
 
 static void *libhandle(int nvml) {
@@ -223,11 +261,32 @@ static void set_real(int i, void *p) {
 static int alive(int pid) { return pid > 0 && (kill(pid, 0) == 0 || errno != ESRCH); }
 
 static void shared_open(const char *path) {
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    const char *grp = getenv("VGPU_SHARED_GROUP");
+    mode_t mode = (grp && !strcmp(grp, "1")) ? 0660 : 0600;
+    int flags = O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags, mode);
     if (fd < 0) return;
-    flock(fd, LOCK_EX);
+    if (flock(fd, LOCK_EX) != 0) {
+        close(fd);
+        return;
+    }
     struct stat st;
-    if (fstat(fd, &st) != 0 || (st.st_size < (off_t)sizeof(struct shreg) && ftruncate(fd, sizeof(struct shreg)) != 0)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink > 1 || st.st_uid != geteuid()) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return;
+    }
+    if (fchmod(fd, mode) != 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return;
+    }
+    int cur_fl = fcntl(fd, F_GETFL);
+    if (cur_fl >= 0 && (cur_fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, cur_fl & ~O_NONBLOCK);
+    if (st.st_size < (off_t)sizeof(struct shreg) && ftruncate(fd, sizeof(struct shreg)) != 0) {
         flock(fd, LOCK_UN);
         close(fd);
         return;
@@ -255,6 +314,7 @@ static int my_slot(void) {
 }
 
 static uint64_t shared_sum(int dev, int reap) {
+    if (dev < 0 || dev >= MAXDEV) dev = 0;
     uint64_t s = 0;
     for (int i = 0; i < NSLOT; i++) {
         int pid = LOAD(shr->s[i].pid);
@@ -264,7 +324,7 @@ static uint64_t shared_sum(int dev, int reap) {
             __atomic_store_n(&shr->s[i].pid, 0, __ATOMIC_RELEASE);
             continue;
         }
-        s += LOAD(shr->s[i].used[dev]);
+        s = add_u64_sat(s, LOAD(shr->s[i].used[dev]));
     }
     return s;
 }
@@ -273,7 +333,7 @@ static void init(void);
 
 static uint64_t vused(int dev) {
     if (dev < 0 || dev >= MAXDEV) dev = 0;
-    return reserve_b + (shr ? shared_sum(dev, 0) : LOAD(used_b[dev]));
+    return add_u64_sat(reserve_b, shr ? shared_sum(dev, 0) : LOAD(used_b[dev]));
 }
 
 static int take_room(int dev, uint64_t n, const char *what) {
@@ -282,17 +342,42 @@ static int take_room(int dev, uint64_t n, const char *what) {
     int ok = 1;
     if (shr) {
         pthread_mutex_lock(&shr_mu);
-        flock(shr_fd, LOCK_EX);
+        if (flock(shr_fd, LOCK_EX) != 0) {
+            pthread_mutex_unlock(&shr_mu);
+            return 0;
+        }
         int me = my_slot();
-        if (me < 0 || (lim && reserve_b + shared_sum(dev, 1) + n > lim)) ok = 0;
-        else __atomic_fetch_add(&shr->s[me].used[dev], n, __ATOMIC_ACQ_REL);
+        if (me < 0) {
+            ok = 0;
+        } else {
+            uint64_t cur_all = shared_sum(dev, 1);
+            uint64_t me_cur = LOAD(shr->s[me].used[dev]);
+            uint64_t with_res = 0, total_need = 0, me_next = 0;
+            if (!add_u64_checked(reserve_b, cur_all, &with_res) ||
+                !add_u64_checked(with_res, n, &total_need) ||
+                !add_u64_checked(me_cur, n, &me_next) ||
+                (lim && total_need > lim)) {
+                ok = 0;
+            } else {
+                __atomic_fetch_add(&shr->s[me].used[dev], n, __ATOMIC_ACQ_REL);
+            }
+        }
         flock(shr_fd, LOCK_UN);
         pthread_mutex_unlock(&shr_mu);
     } else {
         uint64_t cur = LOAD(used_b[dev]);
-        do {
-            if (lim && reserve_b + cur + n > lim) { ok = 0; break; }
-        } while (!__atomic_compare_exchange_n(&used_b[dev], &cur, cur + n, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+        for (;;) {
+            uint64_t with_res = 0, total_need = 0, next = 0;
+            if (!add_u64_checked(reserve_b, cur, &with_res) ||
+                !add_u64_checked(with_res, n, &total_need) ||
+                !add_u64_checked(cur, n, &next) ||
+                (lim && total_need > lim)) {
+                ok = 0;
+                break;
+            }
+            if (__atomic_compare_exchange_n(&used_b[dev], &cur, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                break;
+        }
     }
     if (!ok) {
         vlog(1, "%s of %llu MiB refused on device %d: %llu of %llu MiB used", what, (unsigned long long)(n >> 20), dev,
@@ -305,8 +390,9 @@ static int take_room(int dev, uint64_t n, const char *what) {
 static void give_room(int dev, uint64_t n) {
     if (dev < 0 || dev >= MAXDEV) dev = 0;
     if (shr && shr_me >= 0 && LOAD(shr->s[shr_me].pid) == getpid())
-        __atomic_fetch_sub(&shr->s[shr_me].used[dev], n, __ATOMIC_ACQ_REL);
-    else if (!shr) __atomic_fetch_sub(&used_b[dev], n, __ATOMIC_ACQ_REL);
+        sub_u64_atomic_clamp(&shr->s[shr_me].used[dev], n);
+    else if (!shr)
+        sub_u64_atomic_clamp(&used_b[dev], n);
 }
 
 static int cur_dev(void) {
@@ -405,14 +491,22 @@ VIS CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *p, size_t n, CUpool pool,
 VIS CUresult cuMemAllocPitch_v2(CUdeviceptr *p, size_t *pitch, size_t w, size_t h, unsigned elem) {
     init(); NEED(F_cuMemAllocPitch_v2);
     int dev = cur_dev();
-    uint64_t guess = (uint64_t)((w + 511) & ~(size_t)511) * h;
+    uint64_t w_padded = 0, guess = 0;
+    if (!add_u64_checked((uint64_t)w, 511ULL, &w_padded)) return CUDA_ERROR_OUT_OF_MEMORY;
+    uint64_t aligned_w = w_padded & ~511ULL;
+    if (!mul_u64_checked(aligned_w, (uint64_t)h, &guess)) return CUDA_ERROR_OUT_OF_MEMORY;
     if (!take_room(dev, guess, "cuMemAllocPitch_v2")) return CUDA_ERROR_OUT_OF_MEMORY;
     CUresult r = ((pitch_fn)real(F_cuMemAllocPitch_v2))(p, pitch, w, h, elem);
     if (r != CUDA_SUCCESS) { give_room(dev, guess); return r; }
-    uint64_t n = (uint64_t)*pitch * h;
+    uint64_t n = 0;
+    if (!pitch || !mul_u64_checked((uint64_t)*pitch, (uint64_t)h, &n)) {
+        give_room(dev, guess);
+        if (p && real(F_cuMemFree_v2)) ((free_fn)real(F_cuMemFree_v2))(*p);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     if (n > guess && !take_room(dev, n - guess, "cuMemAllocPitch_v2")) {
         give_room(dev, guess);
-        ((free_fn)real(F_cuMemFree_v2))(*p);
+        if (p && real(F_cuMemFree_v2)) ((free_fn)real(F_cuMemFree_v2))(*p);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     if (n < guess) give_room(dev, guess - n);
@@ -488,13 +582,19 @@ VIS CUresult cuMemUnmap(CUdeviceptr p, size_t n) {
     CUresult r = ((unmap_fn)real(F_cuMemUnmap))(p, n);
     if (r == CUDA_SUCCESS) {
         struct ent m;
+        uint64_t p_u64 = (uint64_t)p, n_u64 = (uint64_t)n;
+        uint64_t end = (UINT64_MAX - p_u64 < n_u64) ? UINT64_MAX : p_u64 + n_u64;
         pthread_mutex_lock(&mu);
-        CUdeviceptr a = p;
-        while (a < p + n && drop(t_map, a, &m)) { unref_locked(m.aux); a += m.size; }
-        for (int b = 0; a < p + n && b < NB; b++)          /* rare: an untracked mapping left a gap */
+        uint64_t a = p_u64;
+        while (a < end && drop(t_map, (CUdeviceptr)a, &m)) {
+            unref_locked(m.aux);
+            if (!m.size || UINT64_MAX - a < m.size) { a = end; break; }
+            a += m.size;
+        }
+        for (int b = 0; a < end && b < NB; b++)          /* rare: an untracked mapping left a gap */
             for (struct ent *e = t_map[b], *next; e; e = next) {
                 next = e->next;
-                if (e->key >= p && e->key < p + n && drop(t_map, e->key, &m)) unref_locked(m.aux);
+                if (e->key >= p_u64 && e->key < end && drop(t_map, e->key, &m)) unref_locked(m.aux);
             }
         pthread_mutex_unlock(&mu);
     }
@@ -763,6 +863,7 @@ VIS CUresult cuGetProcAddress_v2(const char *sym, void **pfn, int ver, cuuint64_
     return swap_proc(sym, pfn, ver, flags, f ? f(sym, pfn, ver, flags, status) : 500);
 }
 
+#if !defined(__APPLE__)
 HID __attribute__((used)) void *vgpu_dlsym_dispatch(void *h, const char *sym) {
     init();
     dlsym_t ds = real_dlsym();
@@ -795,6 +896,7 @@ VIS void *dlsym(void *h, const char *sym) {
     if (h == RTLD_NEXT && real_dlsym()) return real_dlsym()(h, sym);
     return vgpu_dlsym_dispatch(h, sym);
 }
+#endif
 #endif
 
 static void after_fork_child(void) {
@@ -840,6 +942,22 @@ static void real_init(void) {
 VIS uint64_t openvgpu_limit_for_device(int dev) {
     init();
     return limit_for(dev);
+}
+
+VIS int openvgpu_bind_real_for_test(const char *sym, void *fn) {
+    if (!sym || !fn) return 0;
+    init();
+    for (int i = 0; i < F_N; i++)
+        if (!strcmp(F[i].name, sym)) {
+            set_real(i, fn);
+            return 1;
+        }
+    return 0;
+}
+
+VIS int openvgpu_shared_is_mapped(void) {
+    init();
+    return shr != NULL && shr_fd >= 0;
 }
 
 static void init(void) { pthread_once(&once, real_init); }
