@@ -37,6 +37,12 @@ def parser():
 
     sub.add_parser("quickstart", help="inspect local GPUs, OSS status, and optional Nodus Fabric runtime")
 
+    sec_p = sub.add_parser("security-audit", help="audit shim integrity, loader hygiene, permissions, K8s posture, and isolation boundaries")
+    sec_p.add_argument("--json", action="store_true", dest="json_output", help="emit machine-readable JSON audit report")
+    sec_p.add_argument("--strict", action="store_true", help="exit non-zero on WARN as well as FAIL")
+    sec_p.add_argument("--shim-path", default=None, help="explicit path to libopenvgpu.so to inspect")
+    sec_p.add_argument("--manifest", default=None, help="optional Kubernetes YAML or JSON manifest to audit")
+
     mig_p = sub.add_parser("mig", help="one-command hardware MIG partitioning")
     mig_sub = mig_p.add_subparsers(dest="mig_action", required=True)
     mig_sp = mig_sub.add_parser("split", help="split a MIG-capable GPU into hardware partitions")
@@ -299,6 +305,19 @@ def _run_cli_command(args, state: Path) -> int:
         from .simple import quickstart
         print(json.dumps(quickstart(state), indent=2, sort_keys=True, allow_nan=False))
         return 0
+    if args.command == "security-audit":
+        from .security_audit import format_security_audit_report, run_security_audit
+        raw_state = Path(os.path.abspath(os.path.expanduser(args.state_dir)))
+        shim_p = Path(os.path.abspath(os.path.expanduser(args.shim_path))) if args.shim_path else None
+        manifest_p = Path(os.path.abspath(os.path.expanduser(args.manifest))) if args.manifest else None
+        report = run_security_audit(state_dir=raw_state, shim_path=shim_p, manifest_path=manifest_p)
+        if args.json_output:
+            print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
+        else:
+            print(format_security_audit_report(report))
+        if args.strict:
+            return 0 if report["strict_ok"] else 1
+        return 0 if report["ok"] else 1
     if args.command == "slice":
         from .vgpu_oss import OpenVGPUManager, parse_mem_mb
         mgr = OpenVGPUManager(state)
