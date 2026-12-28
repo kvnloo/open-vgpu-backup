@@ -850,6 +850,7 @@ footer.site-footer {
       <a class="nav-link hide-sm" href="#slicer">Slicer</a>
       <a class="nav-link hide-md" href="#why">Architecture</a>
       <a class="nav-link hide-sm" href="#compare">vs SkyPilot &amp; HAMi</a>
+      <a class="nav-link" href="/guides">Migration Guides</a>
       <a class="nav-link hide-md" href="/telemetry">Telemetry</a>
       <a class="nav-link fleet-cta" href="/fleet"><span class="pulse-dot" aria-hidden="true"></span>Live Fleet Console</a>
       <a class="nav-link gh-btn" href="https://github.com/nodus-compute/open-vgpu" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -1165,6 +1166,8 @@ footer.site-footer {
       <strong style="color:var(--ink)">open-vgpu</strong> by Nodus Compute · Apache-2.0 Open-Source Core
     </div>
     <div class="footer-links">
+      <a href="/guides">Migration Guides</a>
+      <a href="/llms-full.txt">llms-full.txt</a>
       <a href="/fleet">Live Fleet Console</a>
       <a href="/telemetry">Telemetry &amp; Privacy</a>
       <a href="/install.sh">install.sh</a>

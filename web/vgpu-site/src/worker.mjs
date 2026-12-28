@@ -4,6 +4,15 @@
 import { INSTALL_SH } from "./install_script.mjs";
 import { renderLandingHTML } from "./ui_landing.mjs";
 import { renderFleetHTML, renderTelemetryDocsHTML } from "./ui_fleet.mjs";
+import {
+  renderGuidesIndexHTML,
+  renderGuideDetailHTML,
+  renderGuideNotFoundHTML,
+  renderRobotsTxt,
+  renderSitemapXml,
+  renderLlmsTxt,
+  renderLlmsFullTxt,
+} from "./ui_guides.mjs";
 
 const TELEMETRY_SCHEMA = "open_vgpu.telemetry.v1";
 const FLEET_NODE_SCHEMA = "open_vgpu.fleet.node.v1";
@@ -1565,6 +1574,83 @@ export default {
       const publicStats = await fetchPublicStatsFromHub(env, origin);
       return htmlResponse(renderTelemetryDocsHTML(publicStats), 200, {
         "Cache-Control": "public, max-age=60",
+      });
+    }
+
+    if ((method === "GET" || method === "HEAD") && (pathname === "/guides" || pathname === "/guides/")) {
+      return htmlResponse(method === "HEAD" ? null : renderGuidesIndexHTML(), 200, {
+        "Cache-Control": "public, max-age=300",
+      });
+    }
+
+    if ((method === "GET" || method === "HEAD") && pathname.startsWith("/guides/")) {
+      const rawSlug = pathname.slice("/guides/".length).replace(/\/+$/, "");
+      let slug = rawSlug;
+      try {
+        slug = decodeURIComponent(rawSlug);
+      } catch {
+        slug = rawSlug;
+      }
+      const guideHtml = slug && !slug.includes("/") ? renderGuideDetailHTML(slug) : null;
+      if (guideHtml) {
+        return htmlResponse(method === "HEAD" ? null : guideHtml, 200, {
+          "Cache-Control": "public, max-age=300",
+        });
+      }
+      const accept = (request.headers.get("accept") || "").toLowerCase();
+      if (accept.includes("application/json")) {
+        return jsonResponse({ ok: false, error: "Guide not found", slug }, 404, {
+          "Cache-Control": "no-store",
+        });
+      }
+      return htmlResponse(method === "HEAD" ? null : renderGuideNotFoundHTML(slug), 404, {
+        "Cache-Control": "no-store",
+      });
+    }
+
+    if ((method === "GET" || method === "HEAD") && pathname === "/robots.txt") {
+      return new Response(method === "HEAD" ? null : renderRobotsTxt(), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          ...BASE_SECURITY_HEADERS,
+        },
+      });
+    }
+
+    if ((method === "GET" || method === "HEAD") && pathname === "/sitemap.xml") {
+      return new Response(method === "HEAD" ? null : renderSitemapXml(), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/xml; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          ...BASE_SECURITY_HEADERS,
+        },
+      });
+    }
+
+    if ((method === "GET" || method === "HEAD") && pathname === "/llms.txt") {
+      return new Response(method === "HEAD" ? null : renderLlmsTxt(), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          ...BASE_SECURITY_HEADERS,
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    if ((method === "GET" || method === "HEAD") && pathname === "/llms-full.txt") {
+      return new Response(method === "HEAD" ? null : renderLlmsFullTxt(), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          ...BASE_SECURITY_HEADERS,
+          ...CORS_HEADERS,
+        },
       });
     }
 

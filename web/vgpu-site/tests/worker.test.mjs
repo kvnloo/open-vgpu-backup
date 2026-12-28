@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 
 import worker, { OpenVGPUHub } from "../src/worker.mjs";
+import { GUIDES } from "../src/ui_guides.mjs";
 
 const ORIGIN = "https://vgpu.nodus-compute.ai";
 // Synthetic non-secret test token (does not match any production secret pattern)
@@ -1251,5 +1252,179 @@ test("25. Cross-runtime wire compat: Python CLI (mem_limit_mb/memory_total_mb) &
   assert.equal(byId["k8s-node-2"].gpus[0].slices[0].reserved_mb, 36864);
   assert.equal(byId["k8s-node-2"].gpus[0].slices[0].used_mb, 35000);
 });
+
+// 26. GET /guides Index & Landing Page Discovery Links
+test("26. GET /guides renders AEO migration hub with all 8 guides, HTML_CSP, JSON-LD, and landing nav discovery", async () => {
+  const { env } = createTestEnv();
+
+  const landingHtml = await (await callWorker(env, "/")).text();
+  assert.match(landingHtml, /href="\/guides">Migration Guides<\/a>/);
+
+  const res = await callWorker(env, "/guides");
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") || "", /text\/html/);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+  assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+  assert.match(res.headers.get("content-security-policy") || "", /default-src 'self'/);
+
+  const html = await res.text();
+  assert.equal(GUIDES.length, 8);
+  for (const g of GUIDES) {
+    assert.ok(html.includes(`/guides/${g.slug}`), `Missing link to /guides/${g.slug} on /guides`);
+  }
+  assert.doesNotMatch(html, /<script[^>]+src=["']https?:\/\//i);
+  assert.doesNotMatch(html, /<link[^>]+href=["']https?:\/\//i);
+
+  const scripts = extractInlineScripts(html);
+  const ldScripts = scripts.filter((s) => /application\/ld\+json/i.test(s.attrs));
+  const jsScripts = scripts.filter((s) => !/application\/ld\+json/i.test(s.attrs));
+  assert.equal(ldScripts.length, 1);
+  const parsedLd = JSON.parse(ldScripts[0].code);
+  assert.equal(parsedLd["@context"], "https://schema.org");
+  assert.ok(Array.isArray(parsedLd["@graph"]));
+
+  jsScripts.forEach((s, idx) => {
+    assert.doesNotThrow(() => new vm.Script(s.code, { filename: `/guides#script-${idx}.js` }));
+  });
+
+  // Trailing slash and HEAD support
+  const headRes = await callWorker(env, "/guides/", { method: "HEAD" });
+  assert.equal(headRes.status, 200);
+  assert.equal(await headRes.text(), "");
+});
+
+// 27. GET /guides/:slug Semantic HTML5, Meta Tags, and Valid JSON-LD (TechArticle, HowTo, FAQPage, BreadcrumbList)
+test("27. GET /guides/migrate-from-hami-core and all 8 guide slugs render semantic HTML5 and valid JSON-LD schemas", async () => {
+  const { env } = createTestEnv();
+
+  for (const g of GUIDES) {
+    const res = await callWorker(env, `/guides/${g.slug}`);
+    assert.equal(res.status, 200, `Expected 200 for /guides/${g.slug}`);
+    assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+    assert.match(res.headers.get("content-security-policy") || "", /default-src 'self'/);
+
+    const html = await res.text();
+    for (const tag of ["<header", "<nav", "<main", "<article", "<aside", "<table"]) {
+      assert.ok(html.includes(tag), `Missing semantic ${tag}> in /guides/${g.slug}`);
+    }
+    assert.ok(html.includes(`<link rel="canonical" href="https://vgpu.nodus-compute.ai/guides/${g.slug}">`));
+    assert.match(html, /property="og:title"/);
+    assert.match(html, /name="twitter:card"/);
+    assert.match(html, /open-vgpu security-audit/);
+
+    const scripts = extractInlineScripts(html);
+    const ldScripts = scripts.filter((s) => /application\/ld\+json/i.test(s.attrs));
+    const jsScripts = scripts.filter((s) => !/application\/ld\+json/i.test(s.attrs));
+    assert.equal(ldScripts.length, 1, `Expected 1 JSON-LD block in /guides/${g.slug}`);
+
+    const ld = JSON.parse(ldScripts[0].code);
+    const types = new Set((ld["@graph"] || []).map((item) => item["@type"]));
+    assert.ok(types.has("TechArticle"), `Missing TechArticle JSON-LD in ${g.slug}`);
+    assert.ok(types.has("HowTo"), `Missing HowTo JSON-LD in ${g.slug}`);
+    assert.ok(types.has("FAQPage"), `Missing FAQPage JSON-LD in ${g.slug}`);
+    assert.ok(types.has("BreadcrumbList"), `Missing BreadcrumbList JSON-LD in ${g.slug}`);
+
+    jsScripts.forEach((s, idx) => {
+      assert.doesNotThrow(() => new vm.Script(s.code, { filename: `/guides/${g.slug}#script-${idx}.js` }));
+    });
+  }
+});
+
+// 28. Unknown /guides/:slug 404 Handling (HTML & JSON + XSS Escaping)
+test("28. GET /guides/unknown-guide returns clean 404 HTML or JSON and safely escapes XSS slugs", async () => {
+  const { env } = createTestEnv();
+
+  const html404 = await callWorker(env, "/guides/%3Cscript%3Ealert(1)%3C%2Fscript%3E");
+  assert.equal(html404.status, 404);
+  assert.match(html404.headers.get("content-type") || "", /text\/html/);
+  const text404 = await html404.text();
+  assert.ok(!text404.includes("<script>alert(1)</script>"), "Unescaped XSS slug leaked in 404 HTML");
+  assert.match(text404, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+  const json404 = await callWorker(env, "/guides/nonexistent-guide", {
+    headers: { Accept: "application/json" },
+  });
+  assert.equal(json404.status, 404);
+  const body404 = await json404.json();
+  assert.deepEqual(body404, { ok: false, error: "Guide not found", slug: "nonexistent-guide" });
+});
+
+// 29. GET /robots.txt AI Search Crawler Permissions & Admin Disallow
+test("29. GET /robots.txt explicitly allows AI answer engine crawlers and disallows /api/v1/telemetry/admin", async () => {
+  const { env } = createTestEnv();
+  const res = await callWorker(env, "/robots.txt");
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") || "", /text\/plain/);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+
+  const txt = await res.text();
+  for (const bot of [
+    "OAI-SearchBot",
+    "GPTBot",
+    "ChatGPT-User",
+    "PerplexityBot",
+    "ClaudeBot",
+    "anthropic-ai",
+    "Google-Extended",
+    "Googlebot",
+    "Bingbot",
+  ]) {
+    assert.ok(txt.includes(`User-agent: ${bot}`), `Missing ${bot} in /robots.txt`);
+  }
+  assert.match(txt, /Disallow: \/api\/v1\/telemetry\/admin/);
+  assert.match(txt, /Sitemap: https:\/\/vgpu\.nodus-compute\.ai\/sitemap\.xml/);
+});
+
+// 30. GET /sitemap.xml XML Validity & Complete Route Coverage
+test("30. GET /sitemap.xml returns valid XML listing /, /guides, all 8 guide slugs, /fleet, /telemetry, /llms.txt, and /llms-full.txt", async () => {
+  const { env } = createTestEnv();
+  const res = await callWorker(env, "/sitemap.xml");
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") || "", /application\/xml/);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+
+  const xml = await res.text();
+  assert.match(xml, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+  for (const expectedPath of [
+    "/",
+    "/guides",
+    ...GUIDES.map((g) => `/guides/${g.slug}`),
+    "/fleet",
+    "/telemetry",
+    "/llms.txt",
+    "/llms-full.txt",
+  ]) {
+    assert.ok(
+      xml.includes(`<loc>https://vgpu.nodus-compute.ai${expectedPath}</loc>`),
+      `Missing ${expectedPath} in /sitemap.xml`
+    );
+  }
+});
+
+// 31. GET /llms.txt & GET /llms-full.txt Machine-Readable Agent Playbooks
+test("31. GET /llms.txt and GET /llms-full.txt serve machine-readable agent migration playbooks", async () => {
+  const { env } = createTestEnv();
+
+  const resShort = await callWorker(env, "/llms.txt");
+  assert.equal(resShort.status, 200);
+  assert.match(resShort.headers.get("content-type") || "", /text\/plain/);
+  assert.equal(resShort.headers.get("cache-control"), "public, max-age=300");
+  const shortTxt = await resShort.text();
+  assert.match(shortTxt, /https:\/\/vgpu\.nodus-compute\.ai\/llms-full\.txt/);
+  assert.match(shortTxt, /open-vgpu security-audit/);
+
+  const resFull = await callWorker(env, "/llms-full.txt");
+  assert.equal(resFull.status, 200);
+  assert.match(resFull.headers.get("content-type") || "", /text\/plain/);
+  assert.equal(resFull.headers.get("cache-control"), "public, max-age=300");
+  const fullTxt = await resFull.text();
+  assert.match(fullTxt, /CUDA_DEVICE_MEMORY_LIMIT_0/);
+  assert.match(fullTxt, /oci:\/\/ghcr\.io\/nodus-compute\/charts\/open-vgpu/);
+  assert.match(fullTxt, /open-vgpu security-audit --manifest/);
+  for (const g of GUIDES) {
+    assert.ok(fullTxt.includes(`/guides/${g.slug}`), `Missing ${g.slug} in /llms-full.txt`);
+  }
+});
+
 
 

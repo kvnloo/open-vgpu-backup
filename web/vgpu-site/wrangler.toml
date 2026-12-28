@@ -11,6 +11,18 @@ workers_dev = true
 # Configure operator admin token out-of-band via Wrangler secrets (never commit secrets):
 #   wrangler secret put ADMIN_BEARER_TOKEN
 
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
 [[durable_objects.bindings]]
 name = "HUB"
 class_name = "OpenVGPUHub"
