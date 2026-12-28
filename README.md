@@ -26,6 +26,7 @@
   <a href="#kubernetes--helm"><b>Kubernetes &amp; DRA</b></a> ·
   <a href="#benchmarks"><b>Benchmarks</b></a> ·
   <a href="#drop-in-hami-migration"><b>HAMi Migration</b></a> ·
+  <a href="docs/migrate/README.md"><b>Migration Guides</b></a> ·
   <a href="#open-vgpu-vs-nodus-fabric"><b>Nodus Fabric</b></a> ·
   <a href="https://vgpu.nodus-compute.ai"><b>Fleet Hub</b></a> ·
   <a href="https://research.nodus-compute.ai"><b>Research</b></a>
@@ -52,7 +53,7 @@
 
 ## Quickstart
 
-Install on any Linux host (Ubuntu 22.04/24.04, Debian 12, RHEL 9; Python 3.10+, zero external dependencies):
+Install on any Linux host (Ubuntu 22.04/24.04, Debian 12, RHEL 9, Python 3.10+, zero external dependencies):
 
 ```bash
 # Option A: Python / uv CLI install from PyPI (auto-compiles bundled libopenvgpu.so on first slice run)
@@ -105,7 +106,7 @@ open-vgpu link --name "prod-gpu-cluster"
 open-vgpu link --token ovgpu_wt_... --watch --interval 10
 ```
 
-**Transparent, Zero-PII Opt-Out Telemetry:** The CLI sends a single lightweight, anonymous usage ping (`open_vgpu.telemetry.v1` — hashed random install UUID, OS/arch, GPU count/model, active slice count; zero hostnames, paths, IPs, or arguments). Inspect or opt out at any time:
+**Transparent, Zero-PII Opt-Out Telemetry:** The CLI sends a single lightweight, anonymous usage ping (`open_vgpu.telemetry.v1` — hashed random install UUID, OS/arch, GPU count/model, active slice count, with zero hostnames, paths, IPs, or arguments). Inspect or opt out at any time:
 
 ```bash
 open-vgpu telemetry status
@@ -143,7 +144,7 @@ helm install open-vgpu oci://ghcr.io/nodus-compute/charts/open-vgpu \
 LD_PRELOAD=/opt/open-vgpu/lib/libopenvgpu.so CUDA_DEVICE_MEMORY_LIMIT=12g python3 train.py
 ```
 
-Unlike HAMi-core (`libvgpu.so`), `libopenvgpu.so` returns the **exact virtual slice limit** from `cuMemGetInfo` and NVML instead of leaking physical 80 GiB host memory (preventing `vLLM` and `SGLang` startup OOMs).
+Unlike HAMi-core (`libvgpu.so`), `libopenvgpu.so` returns the **exact virtual slice limit** from `cuMemGetInfo` and NVML instead of leaking physical 80 GiB host memory (preventing `vLLM` and `SGLang` startup OOMs). For complete step-by-step diffs across **HAMi**, **NVIDIA MPS & Time-Slicing**, **Run:ai & KAI Scheduler**, **Kubernetes 1.32+ DRA**, **Docker / vLLM / SGLang**, and **Ray / SkyPilot / Slurm / JupyterHub**—plus `open-vgpu security-audit` posture checks—see the **[Migration Guides (`docs/migrate/`)](docs/migrate/README.md)** and **[vgpu.nodus-compute.ai/guides](https://vgpu.nodus-compute.ai/guides)**.
 
 ---
 
@@ -201,10 +202,11 @@ Apples-to-apples run on the same **NVIDIA H100 80GB HBM3** serving live `vLLM` (
 
 ## Documentation
 
+- **Migration Guides**: [Agent-Swarm Master Runbook](docs/migrate/README.md) · [From HAMi-core](docs/migrate/from-hami-core.md) · [From NVIDIA MPS & Time-Slicing](docs/migrate/from-nvidia-mps-and-timeslicing.md) · [From Run:ai & KAI](docs/migrate/from-runai-and-kai-scheduler.md) · [From K8s Device Plugin & DRA](docs/migrate/from-k8s-device-plugin-and-dra.md) · [From Docker / vLLM / SGLang](docs/migrate/from-docker-vllm-sglang-pytorch.md) · [From Ray / SkyPilot / Slurm / JupyterHub](docs/migrate/from-ray-skypilot-slurm-jupyterhub.md) · [Multi-Tenant Security Hardening](docs/migrate/multi-tenant-gpu-security-hardening.md) · [Web Guides Hub](https://vgpu.nodus-compute.ai/guides)
 - **Deployment & K8s**: [Operator workflows](docs/operator-workflows.md) · [Kubernetes manifests](kubernetes/README.md) · [Helm chart](charts/open-vgpu/Chart.yaml) · [Grafana dashboard](deploy/grafana/open-vgpu-dashboard.json)
 - **Workloads**: [vLLM & SGLang serving profiles](docs/serving-profiles.md) · [PyTorch training & checkpoints](docs/training.md) · [Hardware qualification matrix](docs/support-matrix.md)
-- **Security & Governance**: [Multi-tenant security architecture](SECURITY_ARCHITECTURE.md) · [Threat model](docs/threat-model.md) · [Licensing (Model A)](LICENSING.md) · [Governance](GOVERNANCE.md) · [CLA](CLA.md)
-- **For Agents**: [`llms.txt`](llms.txt) · [`AGENTS.md`](AGENTS.md) · [REST & Unix-socket API](docs/api.md)
+- **Security & Governance**: [Multi-tenant security architecture](SECURITY_ARCHITECTURE.md) · [Threat model](docs/threat-model.md) · `open-vgpu security-audit` · [Licensing (Model A)](LICENSING.md) · [Governance](GOVERNANCE.md) · [CLA](CLA.md)
+- **For Agents**: [`llms.txt`](llms.txt) · [`llms-full.txt`](https://vgpu.nodus-compute.ai/llms-full.txt) · [`AGENTS.md`](AGENTS.md) · [REST & Unix-socket API](docs/api.md)
 
 ## Contributing & Security
 
