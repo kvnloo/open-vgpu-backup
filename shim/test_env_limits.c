@@ -10,6 +10,56 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    unsigned count;
+    unsigned trip_count;
+    unsigned generation;
+} pthread_barrier_t;
+
+static int pthread_barrier_init(pthread_barrier_t *b, const void *attr, unsigned count) {
+    (void)attr;
+    if (count == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (pthread_mutex_init(&b->mutex, NULL) != 0) return -1;
+    if (pthread_cond_init(&b->cond, NULL) != 0) {
+        pthread_mutex_destroy(&b->mutex);
+        return -1;
+    }
+    b->trip_count = count;
+    b->count = 0;
+    b->generation = 0;
+    return 0;
+}
+
+static int pthread_barrier_destroy(pthread_barrier_t *b) {
+    pthread_cond_destroy(&b->cond);
+    pthread_mutex_destroy(&b->mutex);
+    return 0;
+}
+
+static int pthread_barrier_wait(pthread_barrier_t *b) {
+    pthread_mutex_lock(&b->mutex);
+    unsigned gen = b->generation;
+    if (++b->count >= b->trip_count) {
+        b->generation++;
+        b->count = 0;
+        pthread_cond_broadcast(&b->cond);
+        pthread_mutex_unlock(&b->mutex);
+        return 1;
+    }
+    while (gen == b->generation) {
+        pthread_cond_wait(&b->cond, &b->mutex);
+    }
+    pthread_mutex_unlock(&b->mutex);
+    return 0;
+}
+#endif
+
 #define MAXDEV 16
 #define KIB (1024ULL)
 #define MIB (1024ULL * KIB)
