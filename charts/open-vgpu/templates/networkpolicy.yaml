@@ -1,0 +1,61 @@
+{{- if .Values.security.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: open-vgpu-device-plugin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: open-vgpu
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: open-vgpu
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if or .Values.metricsPort .Values.webhook.enabled }}
+  ingress:
+    - ports:
+        {{- if .Values.metricsPort }}
+        - protocol: TCP
+          port: {{ .Values.metricsPort }}
+        {{- end }}
+        {{- if .Values.webhook.enabled }}
+        - protocol: TCP
+          port: {{ .Values.webhook.containerPort }}
+        {{- end }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.security.networkPolicy.kubeApiCIDR }}
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.security.networkPolicy.kubeApiCIDR | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: {{ .Values.security.networkPolicy.kubeApiPort | default 6443 }}
+    {{- else }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.security.networkPolicy.kubeApiPort | default 6443 }}
+        {{- if not (or .Values.security.networkPolicy.allowFleetEgress .Values.telemetry.enabled .Values.fleet.writeToken .Values.fleet.writeTokenSecretName) }}
+        - protocol: TCP
+          port: 443
+        {{- end }}
+    {{- end }}
+    {{- if or .Values.security.networkPolicy.allowFleetEgress .Values.telemetry.enabled .Values.fleet.writeToken .Values.fleet.writeTokenSecretName }}
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}

@@ -18,12 +18,18 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       serviceAccountName: open-vgpu-device-plugin
+      automountServiceAccountToken: {{ or .Values.dra.enabled .Values.security.automountServiceAccountToken }}
       priorityClassName: system-node-critical
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
       hostPID: false
       hostNetwork: false
+      {{- if .Values.security.seccompProfileEnabled }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

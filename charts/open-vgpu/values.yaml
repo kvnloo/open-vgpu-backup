@@ -52,7 +52,7 @@ dra:
 # Built-in HTTP bind port for Prometheus /metrics, /v1/fleet-node, and the :9400/ui operator console (0 disables).
 metricsPort: 9400
 
-# Opt-out anonymous telemetry heartbeat (zero PII; disable via telemetry.enabled=false or DO_NOT_TRACK=1).
+# Opt-out anonymous telemetry heartbeat (zero PII, disable via telemetry.enabled=false or DO_NOT_TRACK=1).
 telemetry:
   enabled: true
 
@@ -62,3 +62,13 @@ fleet:
   writeToken: ""
   writeTokenSecretName: ""
   writeTokenSecretKey: "write-token"
+
+# Pod and network security hardening posture.
+security:
+  seccompProfileEnabled: true
+  automountServiceAccountToken: false
+  networkPolicy:
+    enabled: false
+    kubeApiPort: 6443
+    kubeApiCIDR: ""
+    allowFleetEgress: true
