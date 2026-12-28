@@ -21,13 +21,19 @@ from typing import Any
 from .errors import Error
 
 _MEM_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?i?b?)?\s*$", re.IGNORECASE)
+MAX_SLICE_MEM_MB = 16777216
+DANGEROUS_LOADER_ENV_VARS = (
+    "LD_AUDIT",
+    "CUDA_INJECTION64_PATH",
+    "NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE",
+)
 
 
 def parse_mem_mb(spec: str | int | float) -> int:
     if isinstance(spec, (int, float)) and not isinstance(spec, bool):
         val = int(spec)
-        if val <= 0:
-            raise Error("invalid_request", "memory limit must be positive", 400)
+        if val <= 0 or val > MAX_SLICE_MEM_MB:
+            raise Error("invalid_request", f"memory limit must be between 1 and {MAX_SLICE_MEM_MB} MiB", 400)
         return val
     if not isinstance(spec, str) or not spec.strip():
         raise Error("invalid_request", "memory limit must be a size like 12g or 8192m", 400)
@@ -46,9 +52,16 @@ def parse_mem_mb(spec: str | int | float) -> int:
         mb = int(num * 1024 * 1024)
     else:
         raise Error("invalid_request", f"unsupported memory unit in {spec!r}", 400)
-    if mb <= 0:
-        raise Error("invalid_request", "memory limit must be positive", 400)
+    if mb <= 0 or mb > MAX_SLICE_MEM_MB:
+        raise Error("invalid_request", f"memory limit must be between 1 and {MAX_SLICE_MEM_MB} MiB", 400)
     return mb
+
+
+def _validate_slice_bounds(gpu_index: int, mem_limit_mb: int) -> None:
+    if isinstance(gpu_index, bool) or not isinstance(gpu_index, int) or gpu_index < 0:
+        raise Error("invalid_request", f"gpu_index must be >= 0, got {gpu_index!r}", 400)
+    if isinstance(mem_limit_mb, bool) or not isinstance(mem_limit_mb, int) or not (1 <= mem_limit_mb <= MAX_SLICE_MEM_MB):
+        raise Error("invalid_request", f"mem_limit_mb must be between 1 and {MAX_SLICE_MEM_MB}, got {mem_limit_mb!r}", 400)
 
 
 def _shim_src_dir() -> Path:
@@ -89,37 +102,77 @@ class OpenVGPUManager:
 
     def __init__(self, state_dir: Path, *, headroom_mb: int = 512):
         self.state_dir = Path(state_dir)
+        if self.state_dir.is_symlink():
+            raise Error("unsafe_state_dir", f"state directory {self.state_dir} must not be a symlink", 400)
         self.vgpu_dir = self.state_dir / "slices"
-        self.vgpu_dir.mkdir(parents=True, exist_ok=True)
+        if self.vgpu_dir.is_symlink():
+            raise Error("unsafe_state_dir", f"slices directory {self.vgpu_dir} must not be a symlink", 400)
+        self.vgpu_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.vgpu_dir, 0o700)
         self.ledger_path = self.vgpu_dir / "ledger.json"
+        self.lock_path = self.vgpu_dir / "ledger.lock"
         self.headroom_mb = headroom_mb
 
+    def _reject_symlinked_ledger(self) -> None:
+        if self.vgpu_dir.is_symlink():
+            raise Error("unsafe_slice_ledger", f"slices directory {self.vgpu_dir} must not be a symlink", 503)
+        if self.ledger_path.is_symlink():
+            raise Error("unsafe_slice_ledger", f"slice ledger {self.ledger_path} must not be a symlink", 503)
+
     def _load(self) -> dict[str, dict[str, Any]]:
+        self._reject_symlinked_ledger()
         try:
-            data = json.loads(self.ledger_path.read_text())
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.ledger_path, flags)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            data = json.loads(raw)
         except FileNotFoundError:
             return {}
         except (OSError, ValueError):
+            if self.ledger_path.is_symlink():
+                raise Error("unsafe_slice_ledger", f"slice ledger {self.ledger_path} must not be a symlink", 503)
             data = None
         # An unreadable ledger may hold live reservations, so never treat it as empty.
         if not isinstance(data, dict) or not all(isinstance(rec, dict) for rec in data.values()):
-            raise Error("slice_ledger_unreadable", f"cannot read slice ledger {self.ledger_path}; repair it before managing slices", 503)
+            raise Error("slice_ledger_unreadable", f"cannot read slice ledger {self.ledger_path}, repair it before managing slices", 503)
         return data
 
     @contextmanager
     def _locked(self):
         """Serialize ledger read-modify-write across processes sharing this state directory."""
-        with open(self.vgpu_dir / "ledger.lock", "a") as lock:
+        self._reject_symlinked_ledger()
+        if self.lock_path.is_symlink():
+            raise Error("unsafe_slice_ledger", f"slice ledger lock {self.lock_path} must not be a symlink", 503)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.lock_path, flags, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "r+", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
-        tmp = self.ledger_path.with_suffix(".tmp")
-        with open(tmp, "w") as f:  # durable before the rename, so a crash never leaves an empty ledger
-            f.write(json.dumps(data, indent=2, sort_keys=True))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.ledger_path)
+        self._reject_symlinked_ledger()
+        tmp = self.ledger_path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        if tmp.is_symlink():
+            raise Error("unsafe_slice_ledger", f"temporary slice ledger {tmp} must not be a symlink", 503)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp, flags, 0o600)
+        os.fchmod(fd, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:  # durable before the rename, so a crash never leaves an empty ledger
+                f.write(json.dumps(data, indent=2, sort_keys=True))
+                f.flush()
+                os.fsync(f.fileno())
+            self._reject_symlinked_ledger()
+            os.replace(tmp, self.ledger_path)
+            os.chmod(self.ledger_path, 0o600)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def query_gpu_mem_mb(gpu_index: int) -> int:
@@ -143,6 +196,7 @@ class OpenVGPUManager:
         )
 
     def create(self, *, gpu_index: int, mem_limit_mb: int, name: str = "", gpu_total_mb: int | None = None) -> dict[str, Any]:
+        _validate_slice_bounds(gpu_index, mem_limit_mb)
         total = gpu_total_mb if gpu_total_mb is not None else self.query_gpu_mem_mb(gpu_index)
         with self._locked():
             committed = self.committed_mb(gpu_index)
@@ -156,7 +210,8 @@ class OpenVGPUManager:
                 )
             sid = f"vgpu-{uuid.uuid4().hex[:10]}"
             sdir = self.vgpu_dir / sid
-            sdir.mkdir(parents=True, exist_ok=True)
+            sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(sdir, 0o700)
             rec = {
                 "slice_id": sid,
                 "name": name or sid,
@@ -191,11 +246,14 @@ class OpenVGPUManager:
 
     def run_in_slice(self, *, gpu_index: int, mem_limit_mb: int, command: list[str], gpu_total_mb: int | None = None) -> int:
         """Run a local command inside a hard-fenced open-vgpu memory slice."""
+        _validate_slice_bounds(gpu_index, mem_limit_mb)
         if not command:
             raise Error("invalid_request", "provide a command after -- (for example: open-vgpu slice run --gpu 0 --mem 12g -- python3 train.py)", 400)
         lib = ensure_open_shim(self.state_dir / "bin")
         rec = self.create(gpu_index=gpu_index, mem_limit_mb=mem_limit_mb, gpu_total_mb=gpu_total_mb)
         env = os.environ.copy()
+        for bad_var in DANGEROUS_LOADER_ENV_VARS:
+            env.pop(bad_var, None)
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
         env["LD_PRELOAD"] = str(lib)
         env["VGPU_MEM_LIMIT_MB"] = str(mem_limit_mb)
@@ -206,5 +264,5 @@ class OpenVGPUManager:
         finally:
             try:
                 self.stop(rec["slice_id"])
-            except Error as exc:  # keep the workload's exit code; the slice stays reserved
+            except Error as exc:  # keep the workload's exit code because the slice stays reserved
                 print(f"warning: could not release slice {rec['slice_id']}: {exc}", file=sys.stderr)
