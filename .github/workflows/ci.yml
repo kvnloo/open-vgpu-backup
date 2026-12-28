@@ -65,6 +65,22 @@ jobs:
           python-version: "3.12"
       - name: Build libopenvgpu.so (zero CUDA headers)
         run: sh shim/build.sh shim/build
+      - name: Run C11 shim ASan + UBSan limit & security hardening tests
+        run: |
+          mkdir -p shim/build-asan
+          gcc -std=gnu11 -O1 -g -fPIC -shared -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -o shim/build-asan/libopenvgpu.so shim/openvgpu.c -ldl -lpthread
+          gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -o shim/build-asan/test_env_limits shim/test_env_limits.c -ldl -lpthread
+          gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -o shim/build-asan/test_security_hardening shim/test_security_hardening.c -ldl -lpthread
+          ./shim/build-asan/test_env_limits shim/build-asan/libopenvgpu.so
+          ./shim/build-asan/test_security_hardening shim/build-asan/libopenvgpu.so
+          ./shim/build-asan/test_security_hardening shim/build/libopenvgpu.so
+          rm -rf shim/build-asan
       - name: Run selected tests (${{ needs.scope.outputs.mode }})
         run: |
           if [ "${{ needs.scope.outputs.tests }}" = "discover" ]; then
@@ -135,8 +151,15 @@ jobs:
           helm template open-vgpu charts/open-vgpu --namespace kube-system \
             --set slicesPerGPU=8 \
             --set webhook.enabled=true \
+            --set security.networkPolicy.enabled=true \
             --set nodeSelector.accelerator=nvidia \
             --set 'tolerations=null' | kubeconform -strict -summary
+      - name: Validate rendered Helm NetworkPolicy & DRA security posture
+        run: |
+          set -o pipefail
+          helm template open-vgpu charts/open-vgpu --namespace kube-system \
+            --set security.networkPolicy.enabled=true \
+            --set dra.enabled=true | kubeconform -strict -summary -verbose
       - name: Validate example Kubernetes manifests
         run: kubeconform -strict -summary -verbose deploy/examples/workloads.yaml
 
