@@ -2,18 +2,22 @@ package plugin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 const (
-	DRADriverName      = "gpu.open-vgpu.ai"
-	DRADeviceClassName = "gpu.open-vgpu.ai"
+	DRADriverName            = "gpu.open-vgpu.ai"
+	DRADeviceClassName       = "gpu.open-vgpu.ai"
+	HardenedPodAnnotation    = "open-vgpu.nodus.ai/hardened"
+	maxAdmissionPayloadBytes = 2 << 20
 )
 
 // AdmissionReviewV1 implements Kubernetes admission.k8s.io/v1 AdmissionReview with zero external K8s SDK bloat.
@@ -44,16 +48,17 @@ type AdmissionError struct {
 
 type partialPod struct {
 	Metadata struct {
-		UID         string            `json:"uid"`
-		Name        string            `json:"name"`
-		GenerateName string           `json:"generateName"`
-		Annotations map[string]string `json:"annotations"`
+		UID          string            `json:"uid"`
+		Name         string            `json:"name"`
+		GenerateName string            `json:"generateName"`
+		Annotations  map[string]string `json:"annotations"`
 	} `json:"metadata"`
 	Spec struct {
 		Volumes    []map[string]any `json:"volumes"`
 		Containers []struct {
-			Name         string `json:"name"`
-			Env          []struct {
+			Name            string         `json:"name"`
+			SecurityContext map[string]any `json:"securityContext"`
+			Env             []struct {
 				Name  string `json:"name"`
 				Value string `json:"value"`
 			} `json:"env"`
@@ -71,6 +76,84 @@ type jsonPatchOp struct {
 	Value any    `json:"value,omitempty"`
 }
 
+var forbiddenHardenedHostPaths = [...]string{
+	"/var/run/docker.sock",
+	"/run/docker.sock",
+	"/run/containerd",
+	"/var/run/containerd",
+	"/dev/infiniband",
+	"/dev/rdma",
+	"/dev/rdma_cm",
+	"/dev/mem",
+	"/dev/kmem",
+	"/root",
+}
+
+func isStrippedLoaderEnv(name string) bool {
+	switch name {
+	case "LD_AUDIT", "CUDA_INJECTION64_PATH", "NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkForbiddenHardenedHostPath(rawPath string) (bool, string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return false, ""
+	}
+	cleaned := path.Clean("/" + strings.TrimLeft(trimmed, "/"))
+	if cleaned == "/" {
+		return true, fmt.Sprintf("forbidden root hostPath %q rejected on hardened pod", rawPath)
+	}
+	for _, prefix := range forbiddenHardenedHostPaths {
+		if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
+			return true, fmt.Sprintf("forbidden hostPath %q rejected on hardened pod", rawPath)
+		}
+	}
+	return false, ""
+}
+
+func buildHardenedSecurityContextOps(pod *partialPod) ([]jsonPatchOp, error) {
+	var ops []jsonPatchOp
+	for idx, c := range pod.Spec.Containers {
+		if c.SecurityContext == nil {
+			ops = append(ops, jsonPatchOp{
+				Op:   "add",
+				Path: fmt.Sprintf("/spec/containers/%d/securityContext", idx),
+				Value: map[string]any{
+					"allowPrivilegeEscalation": false,
+					"seccompProfile": map[string]any{
+						"type": "RuntimeDefault",
+					},
+				},
+			})
+			continue
+		}
+		if priv, ok := c.SecurityContext["privileged"].(bool); ok && priv {
+			return nil, fmt.Errorf("privileged container %q rejected on hardened pod", c.Name)
+		}
+		if _, hasAPE := c.SecurityContext["allowPrivilegeEscalation"]; !hasAPE {
+			ops = append(ops, jsonPatchOp{
+				Op:    "add",
+				Path:  fmt.Sprintf("/spec/containers/%d/securityContext/allowPrivilegeEscalation", idx),
+				Value: false,
+			})
+		}
+		if _, hasSeccomp := c.SecurityContext["seccompProfile"]; !hasSeccomp {
+			ops = append(ops, jsonPatchOp{
+				Op:   "add",
+				Path: fmt.Sprintf("/spec/containers/%d/securityContext/seccompProfile", idx),
+				Value: map[string]any{
+					"type": "RuntimeDefault",
+				},
+			})
+		}
+	}
+	return ops, nil
+}
+
 // HandleMutatePod handles Kubernetes MutatingAdmissionWebhook POST /mutate-pods requests,
 // supporting both native open-vgpu.ai/* and drop-in HAMi nvidia.com/gpumem & gpucores requests.
 func (s *Server) HandleMutatePod(w http.ResponseWriter, r *http.Request) {
@@ -78,8 +161,18 @@ func (s *Server) HandleMutatePod(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdmissionPayloadBytes)
 	var review AdmissionReviewV1
-	if err := json.NewDecoder(r.Body).Decode(&review); err != nil || review.Request == nil {
+	if err := json.NewDecoder(r.Body).Decode(&review); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "AdmissionReview payload exceeds 2 MiB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid AdmissionReview payload", http.StatusBadRequest)
+		return
+	}
+	if review.Request == nil {
 		http.Error(w, "invalid AdmissionReview payload", http.StatusBadRequest)
 		return
 	}
@@ -99,6 +192,40 @@ func (s *Server) HandleMutatePod(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(review.Request.Object, &pod); err != nil || len(pod.Spec.Containers) == 0 {
 		reply(AdmissionRespV1{Allowed: true})
 		return
+	}
+
+	hardened := strings.TrimSpace(pod.Metadata.Annotations[HardenedPodAnnotation]) == "true"
+	var hardenedSecOps []jsonPatchOp
+	if hardened {
+		for _, vol := range pod.Spec.Volumes {
+			hpRaw, ok := vol["hostPath"]
+			if !ok || hpRaw == nil {
+				continue
+			}
+			hpMap, ok := hpRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			pStr, _ := hpMap["path"].(string)
+			if bad, reason := checkForbiddenHardenedHostPath(pStr); bad {
+				s.bumpDenials()
+				reply(AdmissionRespV1{
+					Allowed: false,
+					Status:  &AdmissionError{Code: http.StatusForbidden, Message: reason},
+				})
+				return
+			}
+		}
+		var secErr error
+		hardenedSecOps, secErr = buildHardenedSecurityContextOps(&pod)
+		if secErr != nil {
+			s.bumpDenials()
+			reply(AdmissionRespV1{
+				Allowed: false,
+				Status:  &AdmissionError{Code: http.StatusForbidden, Message: secErr.Error()},
+			})
+			return
+		}
 	}
 
 	podUID := pod.Metadata.UID
@@ -130,6 +257,19 @@ func (s *Server) HandleMutatePod(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if targetIdx < 0 {
+		if len(hardenedSecOps) > 0 {
+			patchBytes, err := json.Marshal(hardenedSecOps)
+			if err != nil {
+				http.Error(w, "failed to marshal JSONPatch", http.StatusInternalServerError)
+				return
+			}
+			reply(AdmissionRespV1{
+				Allowed:   true,
+				PatchType: "JSONPatch",
+				Patch:     patchBytes,
+			})
+			return
+		}
 		reply(AdmissionRespV1{Allowed: true})
 		return
 	}
@@ -185,7 +325,7 @@ func (s *Server) HandleMutatePod(w http.ResponseWriter, r *http.Request) {
 
 	mergedEnv := make([]map[string]string, 0, len(c.Env)+len(envKeys))
 	for _, existing := range c.Env {
-		if _, overridden := dec.Spec.Env[existing.Name]; overridden || existing.Name == "LD_AUDIT" || existing.Name == "CUDA_INJECTION64_PATH" {
+		if _, overridden := dec.Spec.Env[existing.Name]; overridden || isStrippedLoaderEnv(existing.Name) {
 			continue
 		}
 		mergedEnv = append(mergedEnv, map[string]string{"name": existing.Name, "value": existing.Value})
@@ -217,6 +357,7 @@ func (s *Server) HandleMutatePod(w http.ResponseWriter, r *http.Request) {
 			Value: shimMount,
 		})
 	}
+	ops = append(ops, hardenedSecOps...)
 
 	patchBytes, err := json.Marshal(ops)
 	if err != nil {
