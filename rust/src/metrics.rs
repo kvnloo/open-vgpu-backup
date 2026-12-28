@@ -258,6 +258,8 @@ fn write_response(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
          {extra}\
          Connection: close\r\n\
          \r\n",
@@ -270,4 +272,27 @@ fn write_response(
         return;
     }
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_responses_include_security_headers() {
+        let ledger = Arc::new(RwLock::new(SliceLedger::new(1024)));
+        let server = MetricsServer::start("127.0.0.1:0", ledger).unwrap();
+        let addr = server.local_addr();
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(raw.contains("Cache-Control: no-store\r\n"));
+
+        server.shutdown();
+    }
 }

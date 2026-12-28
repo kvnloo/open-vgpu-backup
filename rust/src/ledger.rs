@@ -229,15 +229,18 @@ impl SliceLedger {
         out
     }
 
-    /// Render a standard CDI v0.6.0 JSON document for Docker, Podman, and containerd.
-    pub fn render_cdi_json(&self, host_shim_path: &str) -> String {
+    /// Render a standard CDI v0.6.0 JSON document after validating `host_shim_path`.
+    pub fn try_render_cdi_json(&self, host_shim_path: &str) -> Result<String, String> {
+        validate_shim_path(host_shim_path)?;
+        let escaped_shim = escape_json_string(host_shim_path);
         let mut dev_entries = Vec::new();
         for s in self.slices.values() {
+            let escaped_name = escape_json_string(&s.name);
             let mut env = vec![
                 "\"LD_PRELOAD=/opt/open-vgpu/lib/libopenvgpu.so\"".to_string(),
                 format!("\"VGPU_MEM_LIMIT_MB={}\"", s.mem_limit_mb),
-                format!("\"VGPU_NAME={}\"", s.name),
-                format!("\"VGPU_SHARED=/dev/shm/open-vgpu-{}.shm\"", s.name),
+                format!("\"VGPU_NAME={escaped_name}\""),
+                format!("\"VGPU_SHARED=/dev/shm/open-vgpu-{escaped_name}.shm\""),
                 format!("\"CUDA_VISIBLE_DEVICES={}\"", s.gpu_index),
                 format!("\"NVIDIA_VISIBLE_DEVICES={}\"", s.gpu_index),
             ];
@@ -248,18 +251,62 @@ impl SliceLedger {
                 }
             }
             dev_entries.push(format!(
-                "    {{\n      \"name\": \"{}\",\n      \"containerEdits\": {{\n        \"env\": [{}],\n        \"deviceNodes\": [\n          {{\"path\": \"/dev/nvidia{}\", \"type\": \"c\", \"permissions\": \"rw\"}},\n          {{\"path\": \"/dev/nvidiactl\", \"type\": \"c\", \"permissions\": \"rw\"}},\n          {{\"path\": \"/dev/nvidia-uvm\", \"type\": \"c\", \"permissions\": \"rw\"}}\n        ],\n        \"mounts\": [{{\"hostPath\": \"{}\", \"containerPath\": \"/opt/open-vgpu/lib/libopenvgpu.so\", \"options\": [\"ro\", \"nosuid\", \"nodev\", \"bind\"]}}]\n      }}\n    }}",
-                s.name,
+                "    {{\n      \"name\": \"{escaped_name}\",\n      \"containerEdits\": {{\n        \"env\": [{}],\n        \"deviceNodes\": [\n          {{\"path\": \"/dev/nvidia{}\", \"type\": \"c\", \"permissions\": \"rw\"}},\n          {{\"path\": \"/dev/nvidiactl\", \"type\": \"c\", \"permissions\": \"rw\"}},\n          {{\"path\": \"/dev/nvidia-uvm\", \"type\": \"c\", \"permissions\": \"rw\"}}\n        ],\n        \"mounts\": [{{\"hostPath\": \"{escaped_shim}\", \"containerPath\": \"/opt/open-vgpu/lib/libopenvgpu.so\", \"options\": [\"ro\", \"nosuid\", \"nodev\", \"bind\"]}}]\n      }}\n    }}",
                 env.join(", "),
                 s.gpu_index,
-                host_shim_path
             ));
         }
-        format!(
+        Ok(format!(
             "{{\n  \"cdiVersion\": \"0.6.0\",\n  \"kind\": \"open-vgpu.ai/gpu\",\n  \"devices\": [\n{}\n  ]\n}}\n",
             dev_entries.join(",\n")
-        )
+        ))
     }
+
+    /// Render a standard CDI v0.6.0 JSON document for Docker, Podman, and containerd.
+    pub fn render_cdi_json(&self, host_shim_path: &str) -> String {
+        self.try_render_cdi_json(host_shim_path)
+            .unwrap_or_else(|e| panic!("invalid host_shim_path for CDI generation: {e}"))
+    }
+}
+
+/// Escape a JSON string value per RFC 8259.
+pub fn escape_json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Validate a host shared library path before embedding it into a CDI mount specification.
+pub fn validate_shim_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!("shim path must start with '/': {path:?}"));
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return Err(format!("shim path must not contain '..' traversal segments: {path:?}"));
+    }
+    if path.chars().any(char::is_control) || path.contains(['"', '\\']) {
+        return Err(format!("shim path contains control or quote characters: {path:?}"));
+    }
+    let file_name = path.rsplit('/').next().unwrap_or("");
+    if !path.ends_with(".so") || file_name.len() <= 3 {
+        return Err(format!("shim path must end in a valid .so filename: {path:?}"));
+    }
+    validate_host_mount_safe(path)?;
+    Ok(())
 }
 
 /// Escape a Prometheus label value per the text exposition format 0.0.4 spec.
@@ -649,5 +696,63 @@ mod tests {
         );
         let rendered = l.render_prometheus_metrics();
         assert!(rendered.contains("slice=\"pod\\\"1\\\\ns\\\\2\\nline\""));
+    }
+
+    #[test]
+    fn validate_shim_path_and_cdi_json_reject_traversal_and_injection() {
+        assert!(validate_shim_path("/opt/open-vgpu/lib/libopenvgpu.so").is_ok());
+        assert!(validate_shim_path("/usr/local/lib/libopenvgpu.so").is_ok());
+
+        for bad in [
+            "",
+            "libopenvgpu.so",
+            "relative/libopenvgpu.so",
+            "/opt/open-vgpu/../../root/evil.so",
+            "/opt/../etc/libopenvgpu.so",
+            "/opt/open-vgpu/lib/libopenvgpu",
+            "/opt/open-vgpu/lib/.so",
+            "/opt/open-vgpu/lib/evil\"inject.so",
+            "/opt/open-vgpu/lib/evil\\inject.so",
+            "/opt/open-vgpu/lib/evil\ninject.so",
+            "/opt/open-vgpu/lib/evil\0inject.so",
+            "/var/run/docker.sock",
+            "/dev/infiniband/evil.so",
+            "/root/libopenvgpu.so",
+            "/etc/nodus/libopenvgpu.so",
+            "/run/containerd/libopenvgpu.so",
+        ] {
+            assert!(
+                validate_shim_path(bad).is_err(),
+                "expected validate_shim_path to reject {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            escape_json_string("a\"b\\c\nd\te\x07"),
+            "a\\\"b\\\\c\\nd\\te\\u0007"
+        );
+
+        let mut l = SliceLedger::new(1024);
+        l.register_gpu(0, 16384);
+        l.slices.insert(
+            "raw".into(),
+            SliceRecord {
+                name: "pod\"inj\\test\n1".into(),
+                gpu_index: 0,
+                mem_limit_mb: 1024,
+                compute_pct: None,
+            },
+        );
+        assert!(l.try_render_cdi_json("/opt/../root/evil.so").is_err());
+        let cdi = l.try_render_cdi_json("/opt/open-vgpu/lib/libopenvgpu.so").unwrap();
+        assert!(cdi.contains("\"name\": \"pod\\\"inj\\\\test\\n1\""));
+        assert!(cdi.contains("\"VGPU_NAME=pod\\\"inj\\\\test\\n1\""));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid host_shim_path")]
+    fn render_cdi_json_panics_fail_closed_on_traversal_shim_path() {
+        let l = SliceLedger::new(1024);
+        let _ = l.render_cdi_json("/opt/open-vgpu/../../root/evil.so");
     }
 }
