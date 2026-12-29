@@ -1272,8 +1272,9 @@ test("26. GET /guides renders AEO migration hub with all 8 guides, HTML_CSP, JSO
   for (const g of GUIDES) {
     assert.ok(html.includes(`/guides/${g.slug}`), `Missing link to /guides/${g.slug} on /guides`);
   }
+  assert.ok(html.includes('<link rel="canonical" href="https://vgpu.nodus-compute.ai/guides">'));
   assert.doesNotMatch(html, /<script[^>]+src=["']https?:\/\//i);
-  assert.doesNotMatch(html, /<link[^>]+href=["']https?:\/\//i);
+  assert.doesNotMatch(html, /<link(?![^>]*\brel=["']canonical["'])[^>]+href=["']https?:\/\//i);
 
   const scripts = extractInlineScripts(html);
   const ldScripts = scripts.filter((s) => /application\/ld\+json/i.test(s.attrs));
